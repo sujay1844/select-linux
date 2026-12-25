@@ -11,17 +11,7 @@ psql -f dist/linux.sql                    # 2 seconds
 psql -c "SELECT * FROM linux"             # boots, 2.3 seconds
 ```
 
-```
-                linux
----------------------------------------
- Linux version 6.12.123-postgres ...
- Memory: 27700K/32768K available ...
- Run /init as init process
-
-   Welcome to Linux. Your computer is a PostgreSQL table.
-
- ~ #
-```
+![A psql session that boots Linux, deletes /bin and /etc, rolls back, and runs SQLite inside](demo.gif)
 
 The kernel is unmodified Linux 6.12 with virtual memory, processes and a BusyBox userland. `vi` works. So does SQLite, so you can run a database on Linux on your database.
 

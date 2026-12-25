@@ -49,7 +49,7 @@ dist.mkdir(exist_ok=True)
 sqlite = guest / "sqlite3"
 if sqlite.exists():
     (dist / "sqlite.sql").write_text(f"""-- SQLite, for the Linux in your PostgreSQL. Boots the machine first if there isn't one.
-SELECT linux.boot(quiet => true) WHERE NOT EXISTS (SELECT FROM linux.machine WHERE name = 'linux');
+DO $$ BEGIN IF NOT EXISTS (SELECT FROM linux.machine WHERE name = 'linux') THEN PERFORM linux.boot(quiet => true); END IF; END $$;
 INSERT INTO linux.files (path, permissions, content) VALUES ('/bin/sqlite3', '755', decode('{base64.b64encode(sqlite.read_bytes()).decode()}', 'base64'));
 """)
 print(f"dist/linux.sql {(dist / 'linux.sql').stat().st_size / 1e6:.1f} MB")
