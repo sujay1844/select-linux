@@ -1,0 +1,30 @@
+"""Writes dist/linux.sql: the whole computer in one file that psql can load into a stock PostgreSQL."""
+import struct
+from pathlib import Path
+
+import cpu
+
+here = Path(__file__).parent
+guest = here.parent / "guest" / "out"
+RAM = cpu.RAM_PAGES * 4096
+
+
+def pages(blob, at):
+    for off in range(0, len(blob), 4096):
+        chunk = blob[off:off + 4096].ljust(4096, b"\0")
+        if any(chunk):
+            yield (at + off) // 4096, struct.unpack("<1024I", chunk)
+
+
+images = [("kernel", 0), ("initrd", RAM // 2), ("machine.dtb", RAM - 65536)]
+out = [(here / "schema.sql").read_text(), cpu.cpu()]
+out.append("COPY linux.firmware (page, data) FROM stdin;")
+for name, at in images:
+    for page, words in pages((guest / name).read_bytes(), at):
+        out.append(f"{page}\t{{{','.join(map(str, words))}}}")
+out.append("\\.\n")
+out.append((here / "api.sql").read_text())
+dist = here.parent / "dist"
+dist.mkdir(exist_ok=True)
+(dist / "linux.sql").write_text("\n".join(out))
+print(f"dist/linux.sql {(dist / 'linux.sql').stat().st_size / 1e6:.1f} MB")
