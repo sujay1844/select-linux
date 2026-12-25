@@ -53,9 +53,12 @@ CREATE TABLE interrupt (
 -- What a new machine starts with, in 4 KB pages.
 CREATE TABLE firmware (page int PRIMARY KEY, data int8[] NOT NULL);
 
--- What the compiler knows: how often each address was reached by the interpreter, and the programs' code.
--- Addresses are pc / 4, with the kernel's moved down to start at 1048576.
-CREATE TABLE heat (key int PRIMARY KEY, fresh int NOT NULL, hits int8 NOT NULL DEFAULT 0, hot bool NOT NULL DEFAULT false);
+-- What the compiler knows. Per address: how often the interpreter got there (fresh: since the last compile, hits: ever),
+-- whether a trace starts there (hot), and how often that ran (entries). Addresses are pc / 4, with the kernel's moved
+-- down to start at 1048576.
+CREATE TABLE heat (key int PRIMARY KEY, fresh int8 NOT NULL DEFAULT 0, hits int8 NOT NULL DEFAULT 0,
+                   entries int8 NOT NULL DEFAULT 0, hot bool NOT NULL DEFAULT false);
+-- The programs' code, to compile and later to check that memory still holds the same program.
 CREATE TABLE code (page int PRIMARY KEY, data int8[] NOT NULL);
 
 -- Compiled code: SQL for the path that starts at each key.
@@ -64,8 +67,11 @@ CREATE TABLE trace (id int, key int PRIMARY KEY, weight float8, len int, body te
 -- The CPU's source code: the function, with holes, and the interpreter that goes in one of them.
 CREATE TABLE source (name text PRIMARY KEY, body text NOT NULL);
 
--- Lines of the compiled function where a page fault can happen, and where to resume.
-CREATE TABLE site (version int, line int, resume int8 NOT NULL, PRIMARY KEY (version, line));
+-- Statements in compiled code that can page fault, by the variable they assign, and where to resume.
+CREATE TABLE site (version int, trace int, variable text, resume int8 NOT NULL, PRIMARY KEY (version, trace, variable));
+
+-- Where this kernel keeps things: symbol addresses and structure offsets.
+CREATE TABLE layout (name text PRIMARY KEY, value int8 NOT NULL);
 
 -- Inside the machine text is bytes. Outside it is UTF-8. Bytes are kept as the characters 1 to 255.
 CREATE FUNCTION to_bytes(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT convert_from(convert_to(t, 'UTF8'), 'LATIN1') $$;

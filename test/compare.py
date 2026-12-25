@@ -2,18 +2,19 @@
 
     test/compare.py [instructions] [step] [typed input]
 """
-import subprocess, sys, tempfile
+import os, subprocess, sys, tempfile
 from pathlib import Path
 
 root = Path(__file__).parent.parent
 total, step = int(sys.argv[1]) if len(sys.argv) > 1 else 5_000_000, int(sys.argv[2]) if len(sys.argv) > 2 else 500_000
 typed = sys.argv[3].encode().decode("unicode_escape") if len(sys.argv) > 3 else ""
 STATE = "n, pc, prv, sstatus, sie, stvec, sscratch, sepc, scause, stval, satp"
+ME = f"compare{os.getpid()}"  # so that several can run at once
 NAMES = STATE.split(", ")[1:] + [f"x{i}" for i in range(1, 32)]
 
 
 def sql(text):
-    r = subprocess.run([root / "pg.sh", "psql", "-qAtv", "ON_ERROR_STOP=1"], input=text, capture_output=True, text=True)
+    r = subprocess.run([root / "pg.sh", "psql", "-qAtv", "ON_ERROR_STOP=1"], input="SET statement_timeout = 40000;\n" + text, capture_output=True, text=True)
     if r.returncode: sys.exit(r.stderr)
     return r.stdout.split("\n")
 
@@ -61,28 +62,32 @@ def differences(mine, ref):
     return [f"{k}: sql {a:#x}, reference {b:#x}" for k, a, b in zip(NAMES, mine, ref) if a != b]
 
 
+def remove():
+    sql(f"DELETE FROM linux.machine WHERE name = '{ME}' OR name LIKE '{ME}-%';")
+
+
 def boot():
     quoted = typed.replace("'", "''")
-    sql("DELETE FROM linux.machine WHERE name LIKE 'compare%';")
-    m = int(sql("SELECT linux.create('compare');")[0])
+    remove()
+    m = int(sql(f"SELECT linux.create('{ME}');")[0])
     sql(f"UPDATE linux.machine SET input = '{quoted}' WHERE id = {m};")
     return m
 
 
 def narrow(good, bad):
     """Find the single slice, as short as the CPU allows, after which the two machines differ."""
-    m, name = boot(), "compare"
+    m, name = boot(), ME
     if good: run(m, good, step)
     lo, hi, attempt = good, bad, 0
     while True:
         attempt += 1
-        copy = int(sql(f"SELECT linux.clone('{name}', 'compare{attempt}');")[0])
+        copy = int(sql(f"SELECT linux.clone('{name}', '{ME}-{attempt}');")[0])
         got = run(copy, lo + max(1, (hi - lo) // 2), hi)
         at = max(got)
         wrong = differences(got[at], reference(copy, [at])[0][at][0])
         if wrong and (hi - lo <= 1 or at >= hi): break
         if wrong: hi = at
-        else: lo, name = at, f"compare{attempt}"
+        else: lo, name = at, f"{ME}-{attempt}"
     where = sql(f"SELECT to_hex(pc), prv, status FROM linux.machine WHERE name = '{name}';")[0]
     print(f"FIRST DIFFERENCE after n={lo} (pc|prv|status {where}), seen at n={at}:")
     print("\n".join(wrong))
@@ -95,8 +100,10 @@ good = 0
 for n in sorted(mine):
     if n not in ref or differences(mine[n], ref[n][0]):
         narrow(good, n)
+        remove()
         sys.exit(1)
     good = n
 memory = memory_hash(m) == ref[good][1]
-print(f"{len(mine)} checkpoints up to instruction {good} match, {interrupts} timer interrupts, memory {'matches' if memory else 'DIFFERS'}")
+print(f"{typed[:40]!r}: {len(mine)} checkpoints up to instruction {good} match, {interrupts} timer interrupts, memory {'matches' if memory else 'DIFFERS'}")
+remove()
 sys.exit(not memory)

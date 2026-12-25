@@ -25,7 +25,8 @@ for name, at in images:
     for page, words in pages((guest / name).read_bytes(), at):
         out.append(f"{page}\t{{{','.join(map(str, words))}}}")
 out.append("\\.\n")
-out += [(here / "jit.sql").read_text(), (here / "api.sql").read_text()]
+out += ["COPY linux.layout FROM stdin;", (guest / "layout").read_text().replace(" ", "\t") + "\\.\n"]
+out += [(here / "jit.sql").read_text(), (here / "api.sql").read_text(), (here / "inspect.sql").read_text()]
 dist = here.parent / "dist"
 dist.mkdir(exist_ok=True)
 (dist / "linux.sql").write_text("\n".join(out))

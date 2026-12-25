@@ -16,7 +16,7 @@ slink /bin/sh busybox 777 0 0
 LIST
 [ -x linux/usr/gen_init_cpio ] || gcc -O2 -o linux/usr/gen_init_cpio linux/usr/gen_init_cpio.c
 linux/usr/gen_init_cpio -t 0 rootfs.list > ~/out/initrd
-sed "s/INITRD_END/$(printf '0x%x' $((0x81000000 + $(stat -c %s ~/out/initrd))))/; s/BOOTARGS/${BOOTARGS:-}/" ~/guest/machine.dts | dtc -q -I dts -O dtb -o ~/out/machine.dtb
+sed "s/INITRD_END/$(printf '0x%x' $((0x81000000 + $(stat -c %s ~/out/initrd))))/; s/BOOTARGS/epoch=0000000000/" ~/guest/machine.dts | dtc -q -I dts -O dtb -o ~/out/machine.dtb
 cp linux/arch/riscv/boot/Image ~/out/kernel
 cp linux/System.map ~/out/System.map
 ls -l ~/out

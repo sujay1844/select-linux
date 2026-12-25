@@ -12,10 +12,11 @@ CREATE FUNCTION linux.condition(f3 int, a text, b text) RETURNS text LANGUAGE sq
 $$;
 
 -- Word index in RAM of a virtual address, NULL if its translation is unknown.
-CREATE FUNCTION linux.locate(base text, off int8, pages text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
-  SELECT format('(%s >> 2)::int4 + %s[(%1$s >> 12)::int4]', e, pages)
-  FROM (SELECT CASE WHEN off = 0 THEN base WHEN off > 0 THEN format('(%s + %s)', base, off) ELSE format('(%s - %s)', base, -off) END e) q
-$$;
+CREATE FUNCTION linux.locate(base text, off int8, pages text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF off <> 0 THEN base := format('(%s %s %s)', base, CASE WHEN off > 0 THEN '+' ELSE '-' END, abs(off)); END IF;
+  RETURN format('(%s >> 2)::int4 + %s[(%1$s >> 12)::int4]', base, pages);
+END $$;
 
 -- Binary decision tree over traces lo to hi, split so that busy ones are reached in fewer comparisons.
 CREATE FUNCTION linux.tree(total float8[], lo int, hi int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
@@ -25,24 +26,34 @@ BEGIN
   half := (COALESCE(total[lo - 1], 0) + total[hi]) / 2;
   mid := lo;
   WHILE mid < hi - 1 AND total[mid] < half LOOP mid := mid + 1; END LOOP;
-  RETURN format(E'IF t <= %s THEN\n', mid) || linux.tree(total, lo, mid) || E'ELSE\n' || linux.tree(total, mid + 1, hi) || E'END IF;\n';
+  RETURN format('IF t <= %s THEN ', mid) || linux.tree(total, lo, mid) || 'ELSE ' || linux.tree(total, mid + 1, hi) || 'END IF; ';
 END $$;
 
 -- Store pending register values in their variables, newest first: a value may have been built from an older one,
 -- and so read the variable that the older one is about to overwrite.
-CREATE FUNCTION linux.spill(val text[], def int[], site text[], which int8) RETURNS text LANGUAGE sql IMMUTABLE AS $$
-  SELECT COALESCE(string_agg(format('x%s := %s;%s', r, val[r], COALESCE(site[r], ' ')), '' ORDER BY def[r] DESC), '')
-  FROM generate_series(1, 31) r WHERE val[r] IS NOT NULL AND (which >> r) & 1 = 1
-$$;
+CREATE FUNCTION linux.spill(val text[], def int[], site text[], which int8) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE result text := ''; newest int; r int;
+BEGIN
+  LOOP
+    newest := 0;
+    FOR i IN 1 .. 31 LOOP
+      IF val[i] IS NOT NULL AND (which >> i) & 1 = 1 AND def[i] > newest THEN newest := def[i]; r := i; END IF;
+    END LOOP;
+    IF newest = 0 THEN RETURN result; END IF;
+    result := result || format('x%s := %s;%s', r, val[r], COALESCE(site[r], ' '));
+    which := which & ~(1::int8 << r);
+  END LOOP;
+END $$;
 
 CREATE FUNCTION linux.address_of(key int) RETURNS int8 LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE WHEN key >= 1048576 THEN 3221225472 + (key - 1048576)::int8 * 4 ELSE key::int8 * 4 END
 $$;
 
 -- Memory accesses rely on two properties of PL/pgSQL. An unknown address translation is NULL, which makes the whole
--- expression NULL, and assigning NULL to a variable declared NOT NULL is an error that carries a line number. So a
--- page fault costs nothing until it happens. Lines that can fault end in a comment that says where to resume:
--- an address, plus 2^32 times the number of instructions of the path that come before it.
+-- expression NULL, and assigning NULL to a variable declared NOT NULL is an error that names the variable. So a page
+-- fault costs nothing until it happens. Each statement that can fault assigns a variable no other such statement in
+-- its trace does, and its line ends in a comment that says where to resume: an address, plus 2^32 times the number
+-- of instructions of the path that come before it.
 
 -- Translate one path. follow[i] is where the path goes after instruction i. finish is the key it leaves to,
 -- 0 if it leaves through a register, or -1 if it goes back to its start. Exits are written @key@ for the caller to fill in.
@@ -64,6 +75,7 @@ DECLARE
   first int[] := array_fill(0, ARRAY[32], ARRAY[0]);              -- earliest instruction folded into it
   dep int8[] := array_fill(0::int8, ARRAY[32], ARRAY[0]);         -- register variables it reads
   site text[] := raw;                                             -- end of line comment, if it can fault
+  sited bool[] := array_fill(false, ARRAY[32], ARRAY[0]);         -- a statement that can fault already assigns it
   ram bool[] := array_fill(false, ARRAY[32], ARRAY[0]);           -- it includes a load
   -- Per base register: a word index into RAM, already checked, good for offsets low to high. One set each for loads and stores.
   near_load text[] := raw; load_low int[] := def; load_high int[] := def;
@@ -133,7 +145,7 @@ BEGIN
       IF pend & ~keep <> 0 THEN
         body := body || linux.spill(val, def, site, pend & ~keep) || E'\n';
         FOR r IN 1 .. 31 LOOP
-          IF ((pend & ~keep) >> r) & 1 = 1 THEN val[r] := NULL; raw[r] := NULL; test[r] := NULL; site[r] := NULL; ram[r] := false; mag[r] := 32; done[def[r]] := true; END IF;
+          IF ((pend & ~keep) >> r) & 1 = 1 THEN sited[r] := sited[r] OR site[r] IS NOT NULL; val[r] := NULL; raw[r] := NULL; test[r] := NULL; site[r] := NULL; ram[r] := false; mag[r] := 32; done[def[r]] := true; END IF;
         END LOOP;
       END IF;
     END IF;
@@ -230,7 +242,7 @@ BEGIN
           END IF;
           EXIT WHEN writes[j] = rs1;
         END LOOP;
-        IF uses >= 3 - (op = 35)::int AND nears < 60 THEN
+        IF uses >= 3 - (op = 35)::int THEN
           nears := nears + 1; near := 'b' || nears;
           at := linux.locate(base, low, nv);
           IF low < high THEN at := format('CASE WHEN ((%1$s + %2$s) # (%1$s + %3$s)) < 4096 THEN %4$s END', base, low, high, at); END IF;
@@ -251,23 +263,25 @@ BEGIN
         ELSIF f3 = 0 THEN e := format('((((%s >> %s) & 255) # 128) - 128)', e, sh); wide := true;
         ELSIF f3 = 1 THEN e := format('((((%s >> %s) & 65535) # 32768) - 32768)', e, sh); wide := true; END IF;
       ELSIF op = 35 THEN
-        IF f3 = 2 THEN body := body || format(E'w := %s;%smem[w] := %s;\n', at, mark, s2);
+        nears := nears + 1; near := 'b' || nears;
+        IF f3 = 2 THEN body := body || format(E'%s := %s;%smem[%1$s] := %4$s;\n', near, at, mark, s2);
         ELSE
           n := CASE f3 WHEN 0 THEN 255 ELSE 65535 END;
-          body := body || format('w := %s;%s', at, mark);
+          body := body || format('%s := %s;%s', near, at, mark);
           IF base IS NULL THEN
-            body := body || format(E' mem[w] := (mem[w] & %s) | ((%s & %s) << %s);\n', 4294967295 & ~(n::int8 << sh::int), r2, n, sh);
+            body := body || format(E'mem[%s] := (mem[%1$s] & %2$s) | ((%3$s & %4$s) << %5$s);\n', near, 4294967295 & ~(n::int8 << sh::int), r2, n, sh);
           ELSE
-            body := body || format(E' sh := %s; mem[w] := (mem[w] & ~(%s::int8 << sh)) | ((%s & %2$s) << sh);\n', sh, n, r2);
+            body := body || format(E'sh := %s; mem[%s] := (mem[%2$s] & ~(%3$s::int8 << sh)) | ((%4$s & %3$s) << sh);\n', sh, near, n, r2);
           END IF;
         END IF;
         CONTINUE;
       ELSE
-        body := body || format('w := %s;%s', at, mark);
+        nears := nears + 1; near := 'b' || nears;
+        stmt := '';
         IF j = 3 THEN
-          body := body || format(' IF resv = w THEN mem[w] := %s; v := 0; ELSE v := 1; END IF; resv := -1;', s2);
+          stmt := format('IF resv = w THEN mem[w] := %s; v := 0; ELSE v := 1; END IF; resv := -1;', s2);
         ELSE
-          body := body || ' v := mem[w];' || CASE j
+          stmt := 'v := mem[w];' || CASE j
             WHEN 2 THEN ' resv := w;'
             WHEN 0 THEN format(' mem[w] := (v + %s) & 4294967295;', s2) WHEN 1 THEN format(' mem[w] := %s;', s2)
             WHEN 4 THEN format(' mem[w] := v # %s;', s2) WHEN 12 THEN format(' mem[w] := v & %s;', s2) WHEN 8 THEN format(' mem[w] := v | %s;', s2)
@@ -275,7 +289,7 @@ BEGIN
             WHEN 20 THEN format(' mem[w] := CASE WHEN (v # 2147483648) > (%s # 2147483648) THEN v ELSE %1$s END;', s2)
             WHEN 24 THEN format(' mem[w] := least(v, %s);', s2) ELSE format(' mem[w] := greatest(v, %s);', s2) END;
         END IF;
-        body := body || CASE WHEN rd > 0 THEN format(E' x%s := v;\n', rd) ELSE E'\n' END;
+        body := body || format('%s := %s;%s', near, at, mark) || regexp_replace(stmt, '\mw\M', near, 'g') || CASE WHEN rd > 0 THEN format(E' x%s := v;\n', rd) ELSE E'\n' END;
         IF rd > 0 THEN con[rd] := NULL; near_load[rd] := NULL; near_store[rd] := NULL; done[i] := true; END IF;
         CONTINUE;
       END IF;
@@ -329,10 +343,12 @@ BEGIN
     END LOOP;
     near_load[rd] := NULL; near_store[rd] := NULL;
     con[rd] := c; def[rd] := i; first[rd] := f; mag[rd] := g; dep[rd] := d1 | d2;
-    IF next_def > 0 AND (c IS NOT NULL OR (uses <= 1 AND length(e) < 400 AND NOT loaded) OR (loaded AND f >= i - 1 AND uses = 1 AND next_def = i + 1 AND NOT (op = 3 AND f < i))) THEN
+    IF next_def > 0 AND (c IS NOT NULL OR (uses <= 1 AND length(e) < 400 AND NOT loaded) OR (loaded AND NOT sited[rd] AND f >= i - 1 AND uses = 1 AND next_def = i + 1 AND NOT (op = 3 AND f < i))) THEN
       raw[rd] := e; val[rd] := nv; test[rd] := cnd; site[rd] := CASE WHEN loaded THEN mark END; ram[rd] := from_ram;
     ELSE
+      IF loaded AND sited[rd] THEN temps := temps + 1; body := body || format('a%s := %s;%s', temps, nv, mark); nv := 'a' || temps; loaded := false; END IF;
       body := body || format('x%s := %s;%s', rd, nv, CASE WHEN loaded THEN mark ELSE E'\n' END);
+      sited[rd] := sited[rd] OR loaded;
       site[rd] := NULL; ram[rd] := false; raw[rd] := NULL; val[rd] := NULL; test[rd] := NULL; mag[rd] := 32; done[i] := true;
     END IF;
   END LOOP;
@@ -357,16 +373,17 @@ DECLARE
   cold int; body text; source text; total int := 0; version int := (random() * 2000000000)::int;
 BEGIN
   later := EXISTS (SELECT FROM linux.heat h WHERE h.hot);
-  UPDATE linux.heat h SET hits = h.hits + h.fresh, hot = h.hot OR (later AND h.fresh >= threshold), fresh = 0 WHERE h.fresh > 0;
+  UPDATE linux.heat h SET hits = h.hits + h.fresh, hot = later AND h.entries + h.fresh >= threshold WHERE h.fresh > 0 OR h.hot;
   FOR r IN SELECT 1048576 + f.page * 1024 AS base, f.data FROM linux.firmware f WHERE f.page < 1024
            UNION ALL SELECT c.page * 1024, c.data FROM linux.code c LOOP
     i := r.base;
     FOREACH v IN ARRAY r.data LOOP code[i] := v; i := i + 1; END LOOP;
   END LOOP;
   FOR r IN SELECT h.key, h.hits FROM linux.heat h LOOP heat[r.key] := r.hits; END LOOP;
-  SELECT COALESCE(array_agg(h.key ORDER BY h.hits DESC), '{}'), COALESCE(array_agg(h.hits::float8 ORDER BY h.hits DESC), '{}'),
-         COALESCE(array_agg(h.hot ORDER BY h.hits DESC), '{}')
-    INTO queue, weights, needed FROM linux.heat h WHERE h.hot OR (NOT later AND h.hits >= threshold);
+  SELECT COALESCE(array_agg(q.key ORDER BY q.weight DESC, q.key), '{}'), COALESCE(array_agg(q.weight ORDER BY q.weight DESC, q.key), '{}'),
+         COALESCE(array_agg(q.hot ORDER BY q.weight DESC, q.key), '{}')
+    INTO queue, weights, needed FROM (SELECT h.key, h.hot, (CASE WHEN later THEN h.entries + h.fresh ELSE h.hits END)::float8 AS weight
+                                      FROM linux.heat h WHERE h.hot OR (NOT later AND h.hits >= threshold)) q;
 
   DELETE FROM linux.trace;
   WHILE position_ < cardinality(queue) LOOP
@@ -430,7 +447,8 @@ BEGIN
         ELSE format('pc := %s; t := COALESCE(entry[%s], %s);', linux.address_of(piece::int), piece, cold) END, '' ORDER BY ord)
     FROM string_to_table(t.body, '@') WITH ORDINALITY s(piece, ord)
     LEFT JOIN linux.trace o ON ord % 2 = 0 AND piece <> 'COLD' AND o.key = CASE WHEN ord % 2 = 0 AND piece <> 'COLD' THEN piece::int END);
-  SELECT string_agg(CASE WHEN ord % 2 = 1 THEN piece ELSE t.body END, '' ORDER BY ord) INTO body
+  -- All on one line: the PL/pgSQL parser rescans from the first line at the end of every multi-line IF.
+  SELECT string_agg(CASE WHEN ord % 2 = 1 THEN piece WHEN t.key = -1 THEN t.body ELSE regexp_replace(t.body, '( --\d+)?\n', ' ', 'g') END, '' ORDER BY ord) INTO body
     FROM string_to_table(linux.tree((SELECT array_agg(c.total ORDER BY c.id) FROM (SELECT o.id, sum(o.weight) OVER (ORDER BY o.id) AS total FROM linux.trace o) c), 1,
                                     (SELECT count(*)::int FROM linux.trace)), '@') WITH ORDINALITY s(piece, ord)
     LEFT JOIN linux.trace t ON ord % 2 = 0 AND t.id = CASE WHEN ord % 2 = 0 THEN piece::int END;
@@ -444,10 +462,9 @@ BEGIN
   source := replace(source, '@VERSION@', version::text);
   EXECUTE source;
   DELETE FROM linux.site;
-  INSERT INTO linux.site SELECT version, ord, substring(l FROM '--(\d+)$')::int8
-    FROM string_to_table(split_part(source, '$cpu$', 2), E'\n') WITH ORDINALITY s(l, ord) WHERE l ~ ' --\d+$';
-  UPDATE linux.heat h SET hot = true FROM linux.trace t WHERE t.key = h.key;
-  INSERT INTO linux.heat SELECT t.key, 0, 0, true FROM linux.trace t WHERE t.key >= 0 ON CONFLICT DO NOTHING;
+  INSERT INTO linux.site SELECT version, t.id, f[1], f[2]::int8 FROM linux.trace t, regexp_matches(t.body, '(\w+) := [^;\n]*; --(\d+)\n', 'g') f WHERE t.key >= 0;
+  UPDATE linux.heat h SET hot = false, fresh = 0, entries = 0;
+  INSERT INTO linux.heat AS h (key, hot) SELECT t.key, true FROM linux.trace t WHERE t.key >= 0 ON CONFLICT ON CONSTRAINT heat_pkey DO UPDATE SET hot = true;
   RETURN QUERY SELECT cardinality(queue), total, length(source);
 END $compile$;
 

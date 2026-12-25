@@ -4,5 +4,7 @@ mount -t devtmpfs dev /dev
 mount -t tmpfs tmpfs /tmp
 export PATH=/bin HOME=/root TERM=vt100 PS1='\w # '
 cd /root
+date -s "@$epoch" >/dev/null
+unset epoch
 cat /etc/motd
 exec setsid sh -c 'exec sh </dev/hvc0 >/dev/hvc0 2>&1'

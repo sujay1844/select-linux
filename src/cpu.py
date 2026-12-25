@@ -4,6 +4,7 @@ because a PL/pgSQL call would have to copy the machine's memory."""
 M, S = 4294967295, 2147483648
 RAM_PAGES = 8192
 KERNEL_KEY = 1048576 - (0xC0000000 >> 2)   # code is indexed by pc >> 2: programs first, then the kernel
+WARM_UP = 30
 NEVER = 4611686018427387904
 
 
@@ -371,6 +372,10 @@ def cpu():
         IF profiling THEN i := (pc >> 2)::int4 + key_base; IF i BETWEEN 0 AND 2097151 THEN heat[i] := COALESCE(heat[i], 0) + 1; END IF; END IF;
 {interpreter()}
         t := COALESCE(entry[(pc >> 2)::int4 + key_base], @COLD@);
+        IF ready[t] IS NULL AND NOT profiling THEN
+          uses[t] := uses[t] + 1;
+          IF uses[t] < {WARM_UP} THEN t := @COLD@; ELSE ready[t] := true; END IF;
+        END IF;
         EXIT WHEN t <> @COLD@ OR n >= deadline;
       END LOOP;
       {' '.join(f'x{r} := x[{r + 1}];' for r in range(1, 32))}
@@ -381,10 +386,12 @@ LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan AS $cpu$
 #variable_conflict use_variable
 <<cpu>>
 DECLARE
+  -- Scratch variables of compiled code. The most used names come last, where PL/pgSQL looks first.
+  {' '.join(f'a{r} int8 NOT NULL := 0;' for r in range(1, 101))}
+  {' '.join(f'b{r} int4 NOT NULL := 0;' for r in range(1, 101))}
   -- Machine state, loaded from and saved to the machine table.
   pc int8; prv int4; sstatus int8; sie int8; sip int8; stvec int8; sscratch int8; sepc int8; scause int8;
   stval int8; scounteren int8; satp int8; resv int8; n int8; skew int8; timecmp int8; input text; status text;
-  {' '.join(f'{r} int8 NOT NULL := 0;' for r in regs)}
   -- RAM in words, NULL where a page has not been loaded from the table yet.
   mem int8[] := array_fill(NULL::int8, ARRAY[{RAM_PAGES * 1024}], ARRAY[0]);
   -- Virtual page to (physical word - virtual word), NULL where unknown: kernel and user, reads and writes.
@@ -399,16 +406,18 @@ DECLARE
   user_key int4[] := @USER_KEYS@; user_id int4[] := @USER_IDS@;
   page_first int4[] := array_fill(NULL::int4, ARRAY[1024], ARRAY[0]); page_last int4[] := page_first;
   entry int4[] := array_fill(NULL::int4, ARRAY[2097152], ARRAY[0]); entered int4[] := ARRAY[]::int4[];
+  -- PostgreSQL plans a statement the first time a session runs it, which costs as much as interpreting it 30 times.
+  -- So a session interprets each trace at first, and remembers which ones it has started to run compiled.
+  uses int4[] := array_fill(0, ARRAY[cardinality(head_key)]); ready bool[] := array_fill(NULL::bool, ARRAY[cardinality(head_key)]);
   verified int4[] := array_fill(NULL::int4, ARRAY[{RAM_PAGES}], ARRAY[0]);
   heat int4[]; seen int4[] := array_fill(NULL::int4, ARRAY[1024], ARRAY[0]);
-  w int4 NOT NULL := 0; {' '.join(f'a{r} int8 NOT NULL := 0;' for r in range(1, 101))}
-  {' '.join(f'b{r} int4 NOT NULL := 0;' for r in range(1, 61))}
   -- The current instruction.
   x int8[]; ir int8; op int4; f3 int4; rd int4; a int8; b int8; v int8; va int8; pa int8; pte int8; csr int4; taken bool;
   i int4; j int4; sh int4; page int4; vpage int4; kind int4; words int8[];
   why int4 := 0; cause int8; tval int8;
   stop int8; deadline int8; timer_deadline int8; quiet_since int8; interrupts int8[] := ARRAY[]::int8[];
-  context text; output text := ''; line text := ''; printed text := '';
+  output text := ''; line text := ''; printed text := '';
+  {' '.join(f'{r} int8 NOT NULL := 0;' for r in regs)}
 BEGIN
   SELECT t.pc, t.prv, t.sstatus, t.sie, t.sip, t.stvec, t.sscratch, t.sepc, t.scause, t.stval, t.scounteren,
          t.satp, t.resv, t.n, t.skew, t.timecmp, t.input, t.status, {', '.join(f't.x[{r}]' for r in range(1, 32))}
@@ -424,6 +433,11 @@ BEGIN
     page := user_key[i] >> 10;
     page_first[page] := COALESCE(page_first[page], i); page_last[page] := i;
   END LOOP;
+  IF split_part(current_setting('linux.ready', true), ':', 1) = '@VERSION@' THEN
+    FOREACH i IN ARRAY split_part(current_setting('linux.ready', true), ':', 2)::int4[] LOOP ready[i] := true; END LOOP;
+  END IF;
+  IF profiling THEN ready := array_fill(NULL::bool, ARRAY[cardinality(head_key)]); END IF;
+  ready[@COLD@] := true;
   key_base := CASE prv WHEN 1 THEN {KERNEL_KEY} ELSE 0 END;
   stop := n + budget;
   quiet_since := n + skew;
@@ -468,17 +482,23 @@ BEGIN
     BEGIN
       <<run>>
       LOOP
-        EXIT WHEN n >= deadline;
+        IF n >= deadline OR ready[t] IS NULL THEN
+          EXIT WHEN n >= deadline;
+          uses[t] := uses[t] + 1;
+          IF profiling THEN NULL;
+          ELSIF uses[t] < {WARM_UP} THEN
+            i := head_key[t]; pc := (CASE WHEN i >= 1048576 THEN i - {KERNEL_KEY} ELSE i END)::int8 << 2;
+            t := @COLD@;
+          ELSE ready[t] := true; END IF;
+        END IF;
 @DISPATCH@
       END LOOP;
       IF t <> @COLD@ THEN
-        i := head_key[t];
-        pc := CASE WHEN i >= 1048576 THEN (i - {KERNEL_KEY})::int8 << 2 ELSE i::int8 << 2 END;
+        i := head_key[t]; pc := (CASE WHEN i >= 1048576 THEN i - {KERNEL_KEY} ELSE i END)::int8 << 2;
       END IF;
     EXCEPTION WHEN null_value_not_allowed THEN
       -- Compiled code touched an address with no known translation. The interpreter takes over at that instruction.
-      GET STACKED DIAGNOSTICS context = PG_EXCEPTION_CONTEXT;
-      SELECT s.resume INTO v FROM linux.site s WHERE s.version = @VERSION@ AND s.line = substring(context FROM 'line (\\d+)')::int4;
+            SELECT s.resume INTO v FROM linux.site s WHERE s.version = @VERSION@ AND s.trace = t AND s.variable = substring(SQLERRM FROM '[abx]\\d+');
       IF NOT FOUND THEN RAISE; END IF;
       n := n + (v >> 32); pc := v & {M}; t := @COLD@;
     END;
@@ -496,11 +516,13 @@ BEGIN
   IF output <> '' THEN INSERT INTO linux.console (machine, n, output) VALUES (m, cpu.n, cpu.output); END IF;
   IF echo AND line <> '' THEN RAISE INFO '%', replace(line, E'\\r', ''); END IF;
   IF profiling THEN
-    INSERT INTO linux.heat AS h SELECT q.at, heat[q.at] FROM generate_series(0, 2097151) q(at) WHERE heat[q.at] IS NOT NULL
+    INSERT INTO linux.heat AS h (key, fresh) SELECT q.at, heat[q.at] FROM generate_series(0, 2097151) q(at) WHERE heat[q.at] IS NOT NULL
       ON CONFLICT ON CONSTRAINT heat_pkey DO UPDATE SET fresh = h.fresh + excluded.fresh;
+    UPDATE linux.heat h SET entries = h.entries + uses[t.id] FROM linux.trace t WHERE t.key = h.key AND uses[t.id] > 0;
     INSERT INTO linux.code SELECT q.at, ARRAY(SELECT mem[g] FROM generate_series(seen[q.at] << 10, (seen[q.at] << 10) + 1023) g)
       FROM generate_series(0, 1023) q(at) WHERE seen[q.at] IS NOT NULL ON CONFLICT DO NOTHING;
   END IF;
+  IF NOT profiling THEN PERFORM set_config('linux.ready', '@VERSION@:' || array_positions(ready, true)::text, false); END IF;
   RETURN output;
 END $cpu$;
 """
