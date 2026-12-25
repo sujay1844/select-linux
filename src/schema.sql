@@ -84,6 +84,9 @@ CREATE TABLE code (page int PRIMARY KEY, data int8[] NOT NULL);
 
 -- Compiled code: SQL for the path that starts at each key.
 CREATE TABLE trace (id int, key int PRIMARY KEY, weight float8, len int, body text);
+-- Jumps from one trace straight to another, and how often each was expected in the training run.
+CREATE TABLE edge (source int NOT NULL, target int NOT NULL, weight float8 NOT NULL);
+CREATE INDEX ON edge (source);
 
 -- The CPU's source code: the function, with holes, and the interpreter that goes in one of them.
 CREATE TABLE source (name text PRIMARY KEY, body text NOT NULL);

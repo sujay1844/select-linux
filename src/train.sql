@@ -25,7 +25,7 @@ BEGIN
     END LOOP;
     SELECT * INTO r FROM linux.machine WHERE id = m;
     RAISE INFO 'round %: % instructions in % s', round, r.n, round(extract(epoch FROM clock_timestamp() - began), 1);
-    SELECT * INTO r FROM linux.compile(threshold);
+    SELECT * INTO r FROM linux.compile(threshold, busy => 'infinity');
     RAISE INFO '  % traces, % instructions, % MB of SQL', r.traces, r.instructions, round(r.bytes / 1e6, 1);
     COMMIT;
   END LOOP;

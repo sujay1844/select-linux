@@ -4,7 +4,7 @@ because a PL/pgSQL call would have to copy the machine's memory."""
 M, S = 4294967295, 2147483648
 RAM_PAGES = 8192
 KERNEL_KEY = 1048576 - (0xC0000000 >> 2)   # code is indexed by pc >> 2: programs first, then the kernel
-WARM_UP = 30
+WARM_UP = 10
 NEVER = 4611686018427387904
 
 
@@ -105,111 +105,114 @@ def csr_instruction():
 
 
 def interpreter():
-    """Run instructions one at a time until a jump, a branch or something slow."""
+    """Run instructions one at a time until a jump, a branch or something slow.
+
+    A statement costs far more than an operator, so each kind of instruction is one big expression where it can be.
+    For the same reason instructions are counted from the distance covered since `from_pc`, at every exit."""
+    count = "n := n + ((pc - from_pc) >> 2)"
+    r1, r2, rd = "x[((ir >> 15) & 31)::int4 + 1]", "x[((ir >> 20) & 31)::int4 + 1]", "x[COALESCE(NULLIF((ir >> 7) & 31, 0), 32)::int4 + 1]"
+    imm = f"(((ir >> 20) # 2048) - 2048)"
+    shift, sh = "(ir >> 20 & 31)::int4", "((va & 3) << 3)::int4"
     return f"""
+      from_pc := pc;
       LOOP
         IF pc >> 12 <> code_page THEN
           code_page := (pc >> 12)::int4;
           code_delta := CASE WHEN prv = (code_page >= 786432)::int4 THEN xr[code_page] END;
           IF code_delta IS NULL THEN
-            why := {MISS}; kind := 2; va := pc;
+            why := {MISS}; kind := 2; va := pc; {count};
             EXIT interpreter;
           END IF;
         END IF;
         ir := mem[((pc >> 2) + code_delta)::int4];
-        n := n + 1;
+        IF ir & 127 = 19 THEN
+          {rd} := CASE (ir >> 12) & 7
+            WHEN 0 THEN ({r1} + {imm}) & {M}
+            WHEN 7 THEN {r1} & ({imm} & {M})
+            WHEN 1 THEN ({r1} << {shift}) & {M}
+            WHEN 5 THEN CASE WHEN ir & 1073741824 = 0 THEN {r1} >> {shift} ELSE ({signed(r1)} >> {shift}) & {M} END
+            WHEN 4 THEN {r1} # ({imm} & {M})
+            WHEN 6 THEN {r1} | ({imm} & {M})
+            WHEN 3 THEN ({r1} < ({imm} & {M}))::int4
+            ELSE ({signed(r1)} < {imm})::int4 END;
+          pc := pc + 4;
+          CONTINUE;
+        ELSIF ir & 127 = 3 AND (ir >> 12) & 7 NOT IN (3, 6, 7) THEN
+          va := ({r1} + {imm}) & {M};
+          v := mem[(va >> 2)::int4 + CASE prv WHEN 1 THEN kr[(va >> 12)::int4] ELSE ur[(va >> 12)::int4] END];
+          IF v IS NULL THEN why := {MISS}; kind := 0; {count}; EXIT interpreter; END IF;
+          {rd} := CASE (ir >> 12) & 7
+            WHEN 2 THEN v
+            WHEN 4 THEN (v >> {sh}) & 255
+            WHEN 5 THEN (v >> {sh}) & 65535
+            WHEN 0 THEN ((((v >> {sh}) & 255) # 128) - 128) & {M}
+            ELSE ((((v >> {sh}) & 65535) # 32768) - 32768) & {M} END;
+          pc := pc + 4;
+          CONTINUE;
+        ELSIF ir & 127 = 35 AND (ir >> 12) & 7 < 3 THEN
+          va := ({r1} + ((((ir >> 25) << 5) | ((ir >> 7) & 31)) # 2048) - 2048) & {M};
+          i := (va >> 2)::int4 + CASE prv WHEN 1 THEN kw[(va >> 12)::int4] ELSE uw[(va >> 12)::int4] END;
+          IF i IS NULL THEN why := {MISS}; kind := 1; {count}; EXIT interpreter; END IF;
+          mem[i] := CASE (ir >> 12) & 7
+            WHEN 2 THEN {r2}
+            WHEN 0 THEN (mem[i] & ~(255::int8 << {sh})) | (({r2} & 255) << {sh})
+            ELSE (mem[i] & ~(65535::int8 << {sh})) | (({r2} & 65535) << {sh}) END;
+          pc := pc + 4;
+          CONTINUE;
+        ELSIF ir & 127 = 99 AND (ir >> 12) & 7 NOT IN (2, 3) THEN
+          {count} + 1;
+          pc := CASE WHEN CASE (ir >> 12) & 7
+              WHEN 0 THEN {r1} = {r2}
+              WHEN 1 THEN {r1} <> {r2}
+              WHEN 6 THEN {r1} < {r2}
+              WHEN 7 THEN {r1} >= {r2}
+              WHEN 4 THEN {r1} # {S} < {r2} # {S}
+              ELSE {r1} # {S} >= {r2} # {S} END
+            THEN (pc + ((((ir >> 31) << 12) | ((ir & 128) << 4) | ((ir >> 20) & 2016) | ((ir >> 7) & 30)) # 4096) - 4096) & {M}
+            ELSE pc + 4 END;
+          EXIT;
+        ELSIF ir & 127 = 51 AND ir >> 25 IN (0, 32) THEN
+          {rd} := CASE (ir >> 12) & 7
+            WHEN 0 THEN CASE WHEN ir >> 25 = 0 THEN {r1} + {r2} ELSE {r1} - {r2} END & {M}
+            WHEN 7 THEN {r1} & {r2}
+            WHEN 6 THEN {r1} | {r2}
+            WHEN 4 THEN {r1} # {r2}
+            WHEN 1 THEN ({r1} << ({r2} & 31)::int4) & {M}
+            WHEN 5 THEN CASE WHEN ir >> 25 = 0 THEN {r1} ELSE {signed(r1)} END >> ({r2} & 31)::int4 & {M}
+            WHEN 3 THEN ({r1} < {r2})::int4
+            ELSE ({r1} # {S} < {r2} # {S})::int4 END;
+          pc := pc + 4;
+          CONTINUE;
+        END IF;
+
+        {count} + 1;
+        from_pc := pc + 4;
         op := (ir & 127)::int4;
         f3 := ((ir >> 12) & 7)::int4;
         rd := ((ir >> 7) & 31)::int4 + 1;
-        a := x[((ir >> 15) & 31)::int4 + 1];
-        IF op = 19 THEN
-          b := (((ir >> 20) # 2048) - 2048) & {M};
-          IF f3 = 0 THEN v := (a + b) & {M};
-          ELSIF f3 = 7 THEN v := a & b;
-          ELSIF f3 = 1 THEN v := (a << (b & 31)::int4) & {M};
-          ELSIF f3 = 5 THEN
-            IF ir & 1073741824 = 0 THEN v := a >> (b & 31)::int4;
-            ELSE v := ({signed('a')} >> (b & 31)::int4) & {M}; END IF;
-          ELSIF f3 = 4 THEN v := a # b;
-          ELSIF f3 = 6 THEN v := a | b;
-          ELSIF f3 = 3 THEN v := (a < b)::int4;
-          ELSE v := ((a # {S}) < (b # {S}))::int4; END IF;
-        ELSIF op = 3 THEN
-          va := (a + ((ir >> 20) # 2048) - 2048) & {M};
-          IF prv = 1 THEN v := mem[(va >> 2)::int4 + kr[(va >> 12)::int4]]; ELSE v := mem[(va >> 2)::int4 + ur[(va >> 12)::int4]]; END IF;
-          IF v IS NULL THEN why := {MISS}; kind := 0; n := n - 1; EXIT interpreter; END IF;
-          IF f3 <> 2 THEN
-            v := v >> ((va & 3) << 3)::int4;
-            IF f3 = 4 THEN v := v & 255;
-            ELSIF f3 = 5 THEN v := v & 65535;
-            ELSIF f3 = 0 THEN v := (((v & 255) # 128) - 128) & {M};
-            ELSIF f3 = 1 THEN v := (((v & 65535) # 32768) - 32768) & {M};
-            ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
-          END IF;
-        ELSIF op = 35 THEN
-          va := (a + ((((ir >> 25) << 5) | ((ir >> 7) & 31)) # 2048) - 2048) & {M};
-          IF prv = 1 THEN i := (va >> 2)::int4 + kw[(va >> 12)::int4]; ELSE i := (va >> 2)::int4 + uw[(va >> 12)::int4]; END IF;
-          IF i IS NULL THEN why := {MISS}; kind := 1; n := n - 1; EXIT interpreter; END IF;
-          b := x[((ir >> 20) & 31)::int4 + 1];
-          IF f3 = 2 THEN mem[i] := b;
-          ELSIF f3 = 0 THEN
-            sh := ((va & 3) << 3)::int4;
-            mem[i] := (mem[i] & ~(255::int8 << sh)) | ((b & 255) << sh);
-          ELSIF f3 = 1 THEN
-            sh := ((va & 3) << 3)::int4;
-            mem[i] := (mem[i] & ~(65535::int8 << sh)) | ((b & 65535) << sh);
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
-          pc := pc + 4;
-          CONTINUE;
-        ELSIF op = 99 THEN
-          b := x[((ir >> 20) & 31)::int4 + 1];
-          IF f3 = 0 THEN taken := a = b;
-          ELSIF f3 = 1 THEN taken := a <> b;
-          ELSIF f3 = 6 THEN taken := a < b;
-          ELSIF f3 = 7 THEN taken := a >= b;
-          ELSIF f3 = 4 THEN taken := (a # {S}) < (b # {S});
-          ELSIF f3 = 5 THEN taken := (a # {S}) >= (b # {S});
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
-          IF taken THEN
-            pc := (pc + ((((ir >> 31) << 12) | ((ir & 128) << 4) | ((ir >> 20) & 2016) | ((ir >> 7) & 30)) # 4096) - 4096) & {M};
-          ELSE pc := pc + 4; END IF;
-          EXIT;
-        ELSIF op = 51 THEN
-          b := x[((ir >> 20) & 31)::int4 + 1];
-          i := (ir >> 25)::int4;
-          IF i = 0 THEN
-            IF f3 = 0 THEN v := (a + b) & {M};
-            ELSIF f3 = 7 THEN v := a & b;
-            ELSIF f3 = 6 THEN v := a | b;
-            ELSIF f3 = 4 THEN v := a # b;
-            ELSIF f3 = 1 THEN v := (a << (b & 31)::int4) & {M};
-            ELSIF f3 = 5 THEN v := a >> (b & 31)::int4;
-            ELSIF f3 = 3 THEN v := (a < b)::int4;
-            ELSE v := ((a # {S}) < (b # {S}))::int4; END IF;
-          ELSIF i = 32 AND f3 = 0 THEN v := (a - b) & {M};
-          ELSIF i = 32 AND f3 = 5 THEN v := ({signed('a')} >> (b & 31)::int4) & {M};
-          ELSIF i = 1 THEN
-            IF f3 = 0 THEN v := ((a * (b & 65535)) + (((a * (b >> 16)) & 65535) << 16)) & {M};
-            ELSIF f3 = 3 THEN v := {MULHU};
-            ELSIF f3 = 1 THEN v := ({MULHU} - CASE WHEN a >= {S} THEN b ELSE 0 END - CASE WHEN b >= {S} THEN a ELSE 0 END) & {M};
-            ELSIF f3 = 2 THEN v := ({MULHU} - CASE WHEN a >= {S} THEN b ELSE 0 END) & {M};
-            ELSIF b = 0 THEN v := CASE WHEN f3 < 6 THEN {M} ELSE a END;
-            ELSIF f3 = 5 THEN v := a / b;
-            ELSIF f3 = 7 THEN v := a % b;
-            ELSIF f3 = 4 THEN v := ({signed('a')} / {signed('b')}) & {M};
-            ELSE v := ({signed('a')} % {signed('b')}) & {M}; END IF;
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
-        ELSIF op = 111 THEN
+        a := {r1};
+        IF op = 111 THEN
           IF rd <> 1 THEN x[rd] := pc + 4; END IF;
           pc := (pc + ((((ir >> 31) << 20) | (ir & 1044480) | ((ir >> 9) & 2048) | ((ir >> 20) & 2046)) # 1048576) - 1048576) & {M};
           EXIT;
         ELSIF op = 103 THEN
           v := pc + 4;
-          pc := (a + ((ir >> 20) # 2048) - 2048) & 4294967294;
+          pc := (a + {imm}) & 4294967294;
           IF rd <> 1 THEN x[rd] := v; END IF;
           EXIT;
         ELSIF op = 55 THEN v := ir & 4294963200;
         ELSIF op = 23 THEN v := (pc + (ir & 4294963200)) & {M};
+        ELSIF op = 51 AND ir >> 25 = 1 THEN
+          b := {r2};
+          IF f3 = 0 THEN v := ((a * (b & 65535)) + (((a * (b >> 16)) & 65535) << 16)) & {M};
+          ELSIF f3 = 3 THEN v := {MULHU};
+          ELSIF f3 = 1 THEN v := ({MULHU} - CASE WHEN a >= {S} THEN b ELSE 0 END - CASE WHEN b >= {S} THEN a ELSE 0 END) & {M};
+          ELSIF f3 = 2 THEN v := ({MULHU} - CASE WHEN a >= {S} THEN b ELSE 0 END) & {M};
+          ELSIF b = 0 THEN v := CASE WHEN f3 < 6 THEN {M} ELSE a END;
+          ELSIF f3 = 5 THEN v := a / b;
+          ELSIF f3 = 7 THEN v := a % b;
+          ELSIF f3 = 4 THEN v := ({signed('a')} / {signed('b')}) & {M};
+          ELSE v := ({signed('a')} % {signed('b')}) & {M}; END IF;
         ELSIF op = 115 THEN {csr_instruction()}
         ELSIF op = 47 THEN
           op := (ir >> 27)::int4;
@@ -376,7 +379,7 @@ def cpu():
     """The function's source, with holes the compiler fills: @DISPATCH@ @COLD@ @HEADS@ @USER_KEYS@ @USER_IDS@."""
     regs = [f"x{r}" for r in range(1, 32)]
     interpret = f"""
-      x := ARRAY[0::int8, {', '.join(regs)}];
+      x := ARRAY[0::int8, {', '.join(regs)}, 0];  -- the last one takes what is written to x0
       <<interpreter>>
       LOOP
         IF profiling THEN i := (pc >> 2)::int4 + key_base; IF i BETWEEN 0 AND 2097151 THEN heat[i] := COALESCE(heat[i], 0) + 1; END IF; END IF;
@@ -416,13 +419,13 @@ DECLARE
   user_key int4[] := @USER_KEYS@; user_id int4[] := @USER_IDS@;
   page_first int4[] := array_fill(NULL::int4, ARRAY[1024], ARRAY[0]); page_last int4[] := page_first;
   entry int4[] := array_fill(NULL::int4, ARRAY[2097152], ARRAY[0]); entered int4[] := ARRAY[]::int4[];
-  -- PostgreSQL plans a statement the first time a session runs it, which costs as much as interpreting it 30 times.
+  -- PostgreSQL plans a statement the first time a session runs it, which costs as much as interpreting it 10 times.
   -- So a session interprets each trace at first, and remembers which ones it has started to run compiled.
   uses int4[] := array_fill(0, ARRAY[cardinality(head_key)]); ready bool[] := array_fill(NULL::bool, ARRAY[cardinality(head_key)]);
   verified int4[] := array_fill(NULL::int4, ARRAY[{RAM_PAGES}], ARRAY[0]);
   heat int4[]; seen int4[] := array_fill(NULL::int4, ARRAY[1024], ARRAY[0]);
   -- The current instruction.
-  x int8[]; ir int8; op int4; f3 int4; rd int4; a int8; b int8; v int8; va int8; pa int8; pte int8; csr int4; taken bool;
+  x int8[]; ir int8; op int4; f3 int4; rd int4; a int8; b int8; v int8; va int8; pa int8; pte int8; csr int4; from_pc int8;
   i int4; j int4; sh int4; page int4; vpage int4; kind int4; words int8[];
   why int4 := 0; cause int8; tval int8;
   stop int8; deadline int8; timer_deadline int8; quiet_since int8; interrupts int8[] := ARRAY[]::int8[];

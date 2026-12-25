@@ -234,13 +234,13 @@ BEGIN
       at := CASE WHEN base IS NULL THEN format('%s + %s[%s]', off >> 2, nv, off >> 12) ELSE linux.locate(base, off, nv) END;
       -- Will this base be used again nearby? Then look the page up once, checking that all the uses are in that page,
       -- or in pages that are neighbours in RAM too, as the kernel's are. If not, that is a slow page fault, so programs
-      -- only share between uses close enough together to make it rare.
+      -- only share within 16 bytes, which their pointers are nearly always aligned to.
       IF near IS NULL AND base = 'x' || rs1 AND op <> 47 AND f3 = 2 THEN
         low := imm; high := imm; uses := 1;
         FOR j IN i + 1 .. len LOOP
           IF irs[j] & 127 = op AND (irs[j] >> 12) & 7 = 2 AND (irs[j] >> 15) & 31 = rs1 THEN
             n := CASE op WHEN 3 THEN (irs[j] >> 20 # 2048) - 2048 ELSE ((((irs[j] >> 25) << 5) | ((irs[j] >> 7) & 31)) # 2048) - 2048 END;
-            IF keys[1] >= 1048576 OR n BETWEEN low - 16 AND high + 16 THEN uses := uses + 1; low := least(low, n); high := greatest(high, n); END IF;
+            IF keys[1] >= 1048576 OR n >> 4 = imm >> 4 THEN uses := uses + 1; low := least(low, n); high := greatest(high, n); END IF;
           END IF;
           EXIT WHEN writes[j] = rs1;
         END LOOP;
@@ -360,8 +360,28 @@ BEGIN
   RETURN body || format(E'n := n + %s; @%s@\n', len, finish);
 END $translate$;
 
+-- A trace's code with the traces it often jumps to grafted into the jumps, so that they need no dispatch.
+-- `flow` is how often this copy should run, and `path` holds the traces it is already inside of.
+CREATE FUNCTION linux.graft(source_ int, flow float8, busy float8, path int[]) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r record; self linux.trace; code text; grafts text[] := '{}'; n int := 0;
+BEGIN
+  SELECT * INTO self FROM linux.trace t WHERE t.key = source_;
+  code := regexp_replace(self.body, '( --\d+)?\n', ' ', 'g') || ' CONTINUE run;';
+  IF cardinality(path) >= 6 THEN RETURN code; END IF;
+  FOR r IN SELECT t.id, t.key, sum(e.weight) * flow / self.weight AS flow FROM linux.edge e JOIN linux.trace t ON t.key = e.target
+           WHERE e.source = source_ AND e.target <> ALL (path) AND e.target <> source_ GROUP BY t.id, t.key ORDER BY 3 DESC LOOP
+    EXIT WHEN r.flow < busy;
+    n := n + 1;
+    code := regexp_replace(code, format('t := %s;\s+CONTINUE run;', r.id), format('t := %s; @%s@', r.id, n), 'g');
+    grafts[n] := linux.graft(r.key, r.flow, busy, path || source_);
+  END LOOP;
+  FOR i IN 1 .. n LOOP code := replace(code, format('@%s@', i), grafts[i]); END LOOP;
+  IF cardinality(path) > 0 OR code !~ format('t := %s;\s+CONTINUE run;', self.id) THEN RETURN code; END IF;
+  RETURN '<<again>> LOOP ' || regexp_replace(code, format('t := %s;\s+CONTINUE run;', self.id), format('t := %s; CONTINUE again WHEN n < deadline; CONTINUE run;', self.id), 'g') || ' END LOOP;';
+END $$;
+
 -- Compile everything the interpreter reached at least `threshold` times in profiled runs, and install the new CPU.
-CREATE FUNCTION linux.compile(threshold int DEFAULT 100, longest int DEFAULT 96) RETURNS TABLE (traces int, instructions int, bytes int)
+CREATE FUNCTION linux.compile(threshold int DEFAULT 100, longest int DEFAULT 96, busy float8 DEFAULT 5000) RETURNS TABLE (traces int, instructions int, bytes int)
 LANGUAGE plpgsql AS $compile$
 #variable_conflict use_variable
 DECLARE
@@ -388,6 +408,7 @@ BEGIN
                                       FROM linux.heat h WHERE h.hot OR (NOT later AND h.hits >= threshold)) q;
 
   DELETE FROM linux.trace;
+  DELETE FROM linux.edge;
   WHILE position_ < cardinality(queue) LOOP
     position_ := position_ + 1;
     head := queue[position_];
@@ -410,6 +431,7 @@ BEGIN
         IF flow * (1 - p) >= threshold THEN
           queue := queue || other; weights := weights || flow * (1 - p); needed := needed || true;
         END IF;
+        INSERT INTO linux.edge VALUES (head, other, flow * (1 - p));
         flow := flow * p;
       ELSIF op = 111 THEN
         next := k + ((((((ir >> 31) << 20) | (ir & 1044480) | ((ir >> 9) & 2048) | ((ir >> 20) & 2046)) # 1048576) - 1048576) >> 2);
@@ -432,6 +454,10 @@ BEGIN
 
     compiled[head] := true;
     FOREACH i IN ARRAY keys LOOP covered[i] := true; END LOOP;
+    IF finish > 0 THEN INSERT INTO linux.edge VALUES (head, finish, flow);
+    ELSIF finish = -1 THEN                                                 -- a loop: what enters it leaves it in the end
+      UPDATE linux.edge e SET weight = e.weight * weights[position_] / greatest(weights[position_] - flow, 1) WHERE e.source = head;
+    END IF;
     IF finish > 0 AND flow >= threshold THEN queue := queue || finish; weights := weights || flow; needed := needed || true; END IF;
     INSERT INTO linux.trace VALUES (NULL, head, weights[position_], n, linux.translate(keys, irs, follow, finish));
     total := total + n;
@@ -450,7 +476,7 @@ BEGIN
     FROM string_to_table(t.body, '@') WITH ORDINALITY s(piece, ord)
     LEFT JOIN linux.trace o ON ord % 2 = 0 AND piece <> 'COLD' AND o.key = CASE WHEN ord % 2 = 0 AND piece <> 'COLD' THEN piece::int END);
   -- All on one line: the PL/pgSQL parser rescans from the first line at the end of every multi-line IF.
-  SELECT string_agg(CASE WHEN ord % 2 = 1 THEN piece WHEN t.key = -1 THEN t.body ELSE regexp_replace(t.body, '( --\d+)?\n', ' ', 'g') END, '' ORDER BY ord) INTO body
+  SELECT string_agg(CASE WHEN ord % 2 = 1 THEN piece WHEN t.key = -1 THEN t.body ELSE linux.graft(t.key, t.weight, busy, '{}') END, '' ORDER BY ord) INTO body
     FROM string_to_table(linux.tree((SELECT array_agg(c.total ORDER BY c.id) FROM (SELECT o.id, sum(o.weight) OVER (ORDER BY o.id) AS total FROM linux.trace o) c), 1,
                                     (SELECT count(*)::int FROM linux.trace)), '@') WITH ORDINALITY s(piece, ord)
     LEFT JOIN linux.trace t ON ord % 2 = 0 AND t.id = CASE WHEN ord % 2 = 0 THEN piece::int END;
