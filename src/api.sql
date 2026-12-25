@@ -60,7 +60,7 @@ END $$;
 CREATE OR REPLACE FUNCTION linux.type(keys text, name text DEFAULT 'linux', patience int DEFAULT 3) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE m int := linux.id(name);
 BEGIN
-  PERFORM linux.remember(m, keys);
+  IF keys ~ '[\r\n]' THEN PERFORM linux.remember(m, keys); END IF;
   UPDATE linux.machine SET input = input || linux.to_bytes(keys) WHERE id = m;
   RETURN linux.cpu(m, 100000000000, ' # ', false, patience * 10000000::int8);
 END $$;

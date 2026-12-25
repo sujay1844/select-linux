@@ -4,7 +4,7 @@ because a PL/pgSQL call would have to copy the machine's memory."""
 M, S = 4294967295, 2147483648
 RAM_PAGES = 8192
 KERNEL_KEY = 1048576 - (0xC0000000 >> 2)   # code is indexed by pc >> 2: programs first, then the kernel
-WARM_UP = 10
+WARM_UP = 60   # more is slower, but uses less memory: a boot takes 820 MB at 10, 540 MB at 60 and 400 MB at 150
 NEVER = 4611686018427387904
 
 
@@ -423,7 +423,7 @@ DECLARE
   user_key int4[] := @USER_KEYS@; user_id int4[] := @USER_IDS@;
   page_first int4[] := array_fill(NULL::int4, ARRAY[1024], ARRAY[0]); page_last int4[] := page_first;
   entry int4[] := array_fill(NULL::int4, ARRAY[2097152], ARRAY[0]); entered int4[] := ARRAY[]::int4[];
-  -- PostgreSQL plans a statement the first time a session runs it, which costs as much as interpreting it 10 times.
+  -- PostgreSQL plans a statement the first time a session runs it, which costs memory and time.
   -- So a session interprets each trace at first, and remembers which ones it has started to run compiled.
   uses int4[] := array_fill(0, ARRAY[cardinality(head_key)]); ready bool[] := array_fill(NULL::bool, ARRAY[cardinality(head_key)]);
   verified int4[] := array_fill(NULL::int4, ARRAY[{RAM_PAGES}], ARRAY[0]);

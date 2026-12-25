@@ -42,7 +42,7 @@ if profile.exists():
     used = {int(l.split("\t")[0]) >> 10 for l in lines}
     out += ["COPY linux.code FROM stdin;"] + [f"{p}\t{{{','.join(map(str, w))}}}" for p, w in program((guest / "initrd").read_bytes()) if p in used] + ["\\.\n"]
 out += ["COPY linux.layout FROM stdin;", (guest / "layout").read_text().replace(" ", "\t") + "\\.\n"]
-out += [(here / "jit.sql").read_text(), (here / "api.sql").read_text(), (here / "history.sql").read_text(), (here / "inspect.sql").read_text()]
+out += [(here / "jit.sql").read_text(), (here / "api.sql").read_text(), (here / "history.sql").read_text(), (here / "inspect.sql").read_text(), (here / "front.sql").read_text(), "RESET search_path;\n"]
 dist = here.parent / "dist"
 dist.mkdir(exist_ok=True)
 (dist / "linux.sql").write_text("\n".join(out))
