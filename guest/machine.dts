@@ -6,6 +6,7 @@
 	model = "PostgreSQL";
 	chosen {
 		bootargs = "console=hvc0 BOOTARGS";
+		rng-seed = [2f 3c 42 2a 4a 3b eb 90 12 98 a6 df 85 eb e9 73 83 9a 9a 85 b6 94 99 ec f3 8a c1 0a a6 5c 35 90 36 a4 4d 61 80 bd ee 33 ff e9 65 78 1e ee 5a a4 0d ba 90 a0 c6 31 b0 32 8b 6a 85 0f 85 c8 26 62];
 		linux,initrd-start = <0x81000000>;
 		linux,initrd-end = <INITRD_END>;
 	};

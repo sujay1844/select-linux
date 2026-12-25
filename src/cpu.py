@@ -3,7 +3,7 @@ because a PL/pgSQL call would have to copy the machine's memory."""
 
 M, S = 4294967295, 2147483648
 RAM_PAGES = 8192
-USER = 1048576                       # user-mode half of the address translation arrays
+KERNEL_KEY = 1048576 - (0xC0000000 >> 2)   # code is indexed by pc >> 2: programs first, then the kernel
 NEVER = 4611686018427387904
 
 
@@ -33,8 +33,10 @@ def mark_dirty(page):
 
 
 FLUSH = """
-        FOREACH i IN ARRAY filled LOOP tr[i] := NULL; tw[i] := NULL; END LOOP;
-        filled := ARRAY[]::int4[]; code_page := -1;"""
+        FOREACH i IN ARRAY kfilled LOOP kr[i] := NULL; kw[i] := NULL; END LOOP;
+        FOREACH i IN ARRAY ufilled LOOP ur[i] := NULL; uw[i] := NULL; END LOOP;
+        FOREACH i IN ARRAY entered LOOP entry[i] := NULL; END LOOP;
+        kfilled := ARRAY[]::int4[]; ufilled := ARRAY[]::int4[]; entered := ARRAY[]::int4[]; code_page := -1;"""
 
 # Why the fast loop stopped.
 MISS, TRAP, SBI, WFI, SFENCE, SATP, CSR_BAD = 1, 2, 3, 4, 5, 6, 7
@@ -44,24 +46,24 @@ def csr_instruction():
     return f"""
         IF f3 = 0 THEN
           IF ir = 115 THEN
-            IF prv = 0 THEN why := {TRAP}; cause := 8; tval := 0; EXIT run; END IF;
-            why := {SBI}; EXIT run;
-          ELSIF ir = 1048691 THEN why := {TRAP}; cause := 3; tval := pc; EXIT run;
-          ELSIF prv = 0 THEN why := {TRAP}; cause := 2; tval := ir; EXIT run;
+            IF prv = 0 THEN why := {TRAP}; cause := 8; tval := 0; EXIT interpreter; END IF;
+            why := {SBI}; EXIT interpreter;
+          ELSIF ir = 1048691 THEN why := {TRAP}; cause := 3; tval := pc; EXIT interpreter;
+          ELSIF prv = 0 THEN why := {TRAP}; cause := 2; tval := ir; EXIT interpreter;
           ELSIF ir = 270532723 THEN
             pc := sepc;
             prv := ((sstatus >> 8) & 1)::int4;
             sstatus := (sstatus & ~290::int8) | ((sstatus >> 4) & 2) | 32;
-            side := CASE prv WHEN 0 THEN {USER} ELSE 0 END;
+            key_base := CASE prv WHEN 1 THEN {KERNEL_KEY} ELSE 0 END;
             code_page := -1;
             deadline := timer_deadline;
             EXIT;
-          ELSIF ir = 273678451 THEN why := {WFI}; EXIT run;
-          ELSIF ir >> 25 = 9 THEN why := {SFENCE}; EXIT run;
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+          ELSIF ir = 273678451 THEN why := {WFI}; EXIT interpreter;
+          ELSIF ir >> 25 = 9 THEN why := {SFENCE}; EXIT interpreter;
+          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
         END IF;
         csr := (ir >> 20)::int4;
-        IF prv = 0 AND csr & 768 <> 0 THEN why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+        IF prv = 0 AND csr & 768 <> 0 THEN why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
         i := ((ir >> 15) & 31)::int4;
         b := CASE WHEN f3 >= 4 THEN i ELSE a END;
         IF csr = 256 THEN v := sstatus;
@@ -76,24 +78,20 @@ def csr_instruction():
         ELSIF csr = 261 THEN v := stvec;
         ELSIF csr = 262 THEN v := scounteren;
         ELSIF csr = 324 THEN v := sip | CASE WHEN n - 1 + skew >= timecmp THEN 32 ELSE 0 END;
-        ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+        ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
         IF f3 & 3 = 1 OR i <> 0 THEN
           IF f3 & 3 = 2 THEN b := v | b; ELSIF f3 & 3 = 3 THEN b := v & ~b; END IF;
           IF csr = 256 THEN
             sstatus := (sstatus & ~786722::int8) | (b & 786722);
             IF sstatus & 2 <> 0 THEN deadline := timer_deadline; END IF;
-            IF (v # b) & 786432 <> 0 THEN
-              IF rd <> 0 THEN x[rd] := v; END IF;
-              pc := pc + 4; why := {SATP}; EXIT run;
-            END IF;
           ELSIF csr = 320 THEN sscratch := b;
           ELSIF csr = 321 THEN sepc := b & ~3::int8;
           ELSIF csr = 322 THEN scause := b;
           ELSIF csr = 323 THEN stval := b;
           ELSIF csr = 384 THEN
             satp := b & 2151677951;
-            IF rd <> 0 THEN x[rd] := v; END IF;
-            pc := pc + 4; why := {SATP}; EXIT run;
+            IF rd <> 1 THEN x[rd] := v; END IF;
+            pc := pc + 4; why := {SATP}; EXIT interpreter;
           ELSIF csr = 260 THEN
             sie := b & 546;
             timer_deadline := CASE WHEN sie & 32 <> 0 THEN least(stop, timecmp - skew) ELSE stop END;
@@ -101,7 +99,7 @@ def csr_instruction():
           ELSIF csr = 261 THEN stvec := b;
           ELSIF csr = 262 THEN scounteren := b;
           ELSIF csr = 324 THEN sip := b & 2;
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
         END IF;"""
 
 
@@ -111,14 +109,14 @@ def interpreter():
       LOOP
         IF pc >> 12 <> code_page THEN
           why := {MISS}; kind := 2; va := pc;
-          EXIT run;
+          EXIT interpreter;
         END IF;
         ir := mem[((pc >> 2) + code_delta)::int4];
         n := n + 1;
         op := (ir & 127)::int4;
         f3 := ((ir >> 12) & 7)::int4;
-        rd := ((ir >> 7) & 31)::int4;
-        a := x[((ir >> 15) & 31)::int4];
+        rd := ((ir >> 7) & 31)::int4 + 1;
+        a := x[((ir >> 15) & 31)::int4 + 1];
         IF op = 19 THEN
           b := (((ir >> 20) # 2048) - 2048) & {M};
           IF f3 = 0 THEN v := (a + b) & {M};
@@ -133,21 +131,21 @@ def interpreter():
           ELSE v := ((a # {S}) < (b # {S}))::int4; END IF;
         ELSIF op = 3 THEN
           va := (a + ((ir >> 20) # 2048) - 2048) & {M};
-          v := mem[((va >> 2) + tr[(va >> 12)::int4 + side])::int4];
-          IF v IS NULL THEN why := {MISS}; kind := 0; n := n - 1; EXIT run; END IF;
+          IF prv = 1 THEN v := mem[(va >> 2)::int4 + kr[(va >> 12)::int4]]; ELSE v := mem[(va >> 2)::int4 + ur[(va >> 12)::int4]]; END IF;
+          IF v IS NULL THEN why := {MISS}; kind := 0; n := n - 1; EXIT interpreter; END IF;
           IF f3 <> 2 THEN
             v := v >> ((va & 3) << 3)::int4;
             IF f3 = 4 THEN v := v & 255;
             ELSIF f3 = 5 THEN v := v & 65535;
             ELSIF f3 = 0 THEN v := (((v & 255) # 128) - 128) & {M};
             ELSIF f3 = 1 THEN v := (((v & 65535) # 32768) - 32768) & {M};
-            ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+            ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
           END IF;
         ELSIF op = 35 THEN
-          va := (a + ((((ir >> 25) << 5) | rd) # 2048) - 2048) & {M};
-          i := ((va >> 2) + tw[(va >> 12)::int4 + side])::int4;
-          IF i IS NULL THEN why := {MISS}; kind := 1; n := n - 1; EXIT run; END IF;
-          b := x[((ir >> 20) & 31)::int4];
+          va := (a + ((((ir >> 25) << 5) | ((ir >> 7) & 31)) # 2048) - 2048) & {M};
+          IF prv = 1 THEN i := (va >> 2)::int4 + kw[(va >> 12)::int4]; ELSE i := (va >> 2)::int4 + uw[(va >> 12)::int4]; END IF;
+          IF i IS NULL THEN why := {MISS}; kind := 1; n := n - 1; EXIT interpreter; END IF;
+          b := x[((ir >> 20) & 31)::int4 + 1];
           IF f3 = 2 THEN mem[i] := b;
           ELSIF f3 = 0 THEN
             sh := ((va & 3) << 3)::int4;
@@ -155,24 +153,24 @@ def interpreter():
           ELSIF f3 = 1 THEN
             sh := ((va & 3) << 3)::int4;
             mem[i] := (mem[i] & ~(65535::int8 << sh)) | ((b & 65535) << sh);
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
           pc := pc + 4;
           CONTINUE;
         ELSIF op = 99 THEN
-          b := x[((ir >> 20) & 31)::int4];
+          b := x[((ir >> 20) & 31)::int4 + 1];
           IF f3 = 0 THEN taken := a = b;
           ELSIF f3 = 1 THEN taken := a <> b;
           ELSIF f3 = 6 THEN taken := a < b;
           ELSIF f3 = 7 THEN taken := a >= b;
           ELSIF f3 = 4 THEN taken := (a # {S}) < (b # {S});
           ELSIF f3 = 5 THEN taken := (a # {S}) >= (b # {S});
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
           IF taken THEN
             pc := (pc + ((((ir >> 31) << 12) | ((ir & 128) << 4) | ((ir >> 20) & 2016) | ((ir >> 7) & 30)) # 4096) - 4096) & {M};
           ELSE pc := pc + 4; END IF;
           EXIT;
         ELSIF op = 51 THEN
-          b := x[((ir >> 20) & 31)::int4];
+          b := x[((ir >> 20) & 31)::int4 + 1];
           i := (ir >> 25)::int4;
           IF i = 0 THEN
             IF f3 = 0 THEN v := (a + b) & {M};
@@ -195,27 +193,28 @@ def interpreter():
             ELSIF f3 = 7 THEN v := a % b;
             ELSIF f3 = 4 THEN v := ({signed('a')} / {signed('b')}) & {M};
             ELSE v := ({signed('a')} % {signed('b')}) & {M}; END IF;
-          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
+          ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
         ELSIF op = 111 THEN
-          IF rd <> 0 THEN x[rd] := pc + 4; END IF;
+          IF rd <> 1 THEN x[rd] := pc + 4; END IF;
           pc := (pc + ((((ir >> 31) << 20) | (ir & 1044480) | ((ir >> 9) & 2048) | ((ir >> 20) & 2046)) # 1048576) - 1048576) & {M};
           EXIT;
         ELSIF op = 103 THEN
           v := pc + 4;
           pc := (a + ((ir >> 20) # 2048) - 2048) & 4294967294;
-          IF rd <> 0 THEN x[rd] := v; END IF;
+          IF rd <> 1 THEN x[rd] := v; END IF;
           EXIT;
         ELSIF op = 55 THEN v := ir & 4294963200;
         ELSIF op = 23 THEN v := (pc + (ir & 4294963200)) & {M};
         ELSIF op = 115 THEN {csr_instruction()}
         ELSIF op = 47 THEN
           op := (ir >> 27)::int4;
-          i := ((a >> 2) + CASE op WHEN 2 THEN tr[(a >> 12)::int4 + side] ELSE tw[(a >> 12)::int4 + side] END)::int4;
+          page := (a >> 12)::int4;
+          i := (a >> 2)::int4 + CASE WHEN prv = 1 THEN CASE op WHEN 2 THEN kr[page] ELSE kw[page] END ELSE CASE op WHEN 2 THEN ur[page] ELSE uw[page] END END;
           IF i IS NULL THEN
             why := {MISS}; kind := CASE op WHEN 2 THEN 0 ELSE 1 END; va := a; n := n - 1;
-            EXIT run;
+            EXIT interpreter;
           END IF;
-          b := x[((ir >> 20) & 31)::int4];
+          b := x[((ir >> 20) & 31)::int4 + 1];
           v := mem[i];
           IF op = 2 THEN resv := i;
           ELSIF op = 3 THEN
@@ -229,16 +228,34 @@ def interpreter():
               WHEN 24 THEN least(v, b) ELSE greatest(v, b) END;
           END IF;
         ELSIF op = 15 THEN pc := pc + 4; CONTINUE;
-        ELSE why := {TRAP}; cause := 2; tval := ir; EXIT run; END IF;
-        IF rd <> 0 THEN x[rd] := v; END IF;
+        ELSE why := {TRAP}; cause := 2; tval := ir; EXIT interpreter; END IF;
+        IF rd <> 1 THEN x[rd] := v; END IF;
         pc := pc + 4;
       END LOOP;"""
+
+
+# A program's page may run as compiled code only while its contents are what the compiler saw.
+ENTER_PAGE = f"""
+            IF verified[page] IS DISTINCT FROM vpage THEN
+              verified[page] := CASE WHEN EXISTS (SELECT FROM linux.code c WHERE c.page = vpage AND c.data =
+                ARRAY(SELECT mem[g] FROM generate_series(page << 10, (page << 10) + 1023) g)) THEN vpage ELSE -1 END;
+              {FLUSH}
+              kw[786432 + page] := NULL;
+              code_page := vpage;
+            END IF;
+            IF verified[page] = vpage AND page_first[vpage] IS NOT NULL THEN
+              FOR j IN page_first[vpage] .. page_last[vpage] LOOP
+                entry[user_key[j]] := user_id[j];
+                entered := entered || user_key[j];
+              END LOOP;
+            END IF;
+            seen[vpage] := page;"""
 
 
 def walk():
     """Translate va through the page tables, then either fill the translation arrays or trap."""
     return f"""
-      IF satp < {S} THEN pa := va; pte := 199; level := 0;
+      IF satp < {S} THEN pa := va;
       ELSE
         pa := NULL;
         page := ((satp & 4194303) - {S >> 12})::int4;
@@ -249,8 +266,8 @@ def walk():
           pte := mem[i];
           EXIT WHEN pte & 1 = 0 OR pte & 6 = 4;
           IF pte & 14 = 0 THEN page := ((pte >> 10) - {S >> 12})::int4; CONTINUE; END IF;
-          EXIT WHEN CASE WHEN prv = 0 THEN pte & 16 = 0 ELSE pte & 16 <> 0 AND (kind = 2 OR sstatus & 262144 = 0) END;
-          EXIT WHEN CASE kind WHEN 2 THEN pte & 8 = 0 WHEN 1 THEN pte & 4 = 0 ELSE pte & 2 = 0 AND (sstatus & 524288 = 0 OR pte & 8 = 0) END;
+          EXIT WHEN CASE WHEN prv = 0 THEN pte & 16 = 0 ELSE pte & 16 <> 0 AND kind = 2 END;
+          EXIT WHEN CASE kind WHEN 2 THEN pte & 8 = 0 WHEN 1 THEN pte & 4 = 0 ELSE pte & 2 = 0 END;
           EXIT WHEN level = 1 AND (pte >> 10) & 1023 <> 0;
           v := pte | CASE kind WHEN 1 THEN 192 ELSE 64 END;
           IF v <> pte THEN mem[i] := v; {mark_dirty('page')} END IF;
@@ -265,15 +282,32 @@ def walk():
       ELSE
         page := ((pa - {S}) >> 12)::int4;
         {load_page('page')}
+        vpage := (va >> 12)::int4;
         IF kind = 2 THEN
-          code_page := va >> 12;
-          code_delta := ((page - code_page) << 10);
+          code_page := vpage;
+          code_delta := (page - vpage) << 10;
+          IF prv = 0 AND vpage < 1024 THEN
+            {ENTER_PAGE}
+          END IF;
         ELSE
-          i := (va >> 12)::int4 + side;
-          IF kind = 0 THEN tr[i] := (page - (va >> 12)) << 10;
-          ELSE tw[i] := (page - (va >> 12)) << 10; tr[i] := tw[i]; {mark_dirty('page')} END IF;
-          -- Linux never moves its direct map of RAM, so those entries can outlive a flush.
-          IF va < 3221225472 OR va >= {3221225472 + RAM_PAGES * 4096} OR prv = 0 OR satp < {S} THEN filled := filled || i; END IF;
+          i := (page - vpage) << 10;
+          IF kind = 1 THEN
+            {mark_dirty('page')}
+            IF verified[page] IS NOT NULL THEN                -- compiled code is being overwritten
+              verified[page] := NULL;
+              FOREACH j IN ARRAY entered LOOP entry[j] := NULL; END LOOP;
+              entered := ARRAY[]::int4[];
+              code_page := -1;
+            END IF;
+          END IF;
+          IF prv = 0 THEN
+            ur[vpage] := i; IF kind = 1 THEN uw[vpage] := i; END IF;
+            ufilled := ufilled || vpage;
+          ELSE
+            kr[vpage] := i; IF kind = 1 THEN kw[vpage] := i; END IF;
+            -- Linux never moves its direct map of RAM, so those entries can outlive a flush.
+            IF satp < {S} OR vpage < 786432 OR vpage >= {786432 + RAM_PAGES} THEN kfilled := kfilled || vpage; END IF;
+          END IF;
         END IF;
       END IF;"""
 
@@ -283,22 +317,22 @@ def firmware():
     return f"""
       pc := pc + 4;
       a := 0; b := 0;
-      IF x[17] = {0x54494D45} THEN                                       -- set timer
-        timecmp := CASE WHEN x[11] >= 1073741824 THEN {NEVER} ELSE x[10] | (x[11] << 32) END;
-      ELSIF x[17] = {0x4442434E} THEN                                   -- console
-        va := x[11] - {S};
-        IF x[16] = 2 THEN printed := chr((x[10] & 255)::int4);
-        ELSIF va < 0 OR va + x[10] > {RAM_PAGES * 4096} THEN a := {M - 2};
-        ELSIF x[16] = 0 THEN
+      IF x17 = {0x54494D45} THEN                                       -- set timer
+        timecmp := CASE WHEN x11 >= 1073741824 THEN {NEVER} ELSE x10 | (x11 << 32) END;
+      ELSIF x17 = {0x4442434E} THEN                                   -- console
+        va := x11 - {S};
+        IF x16 = 2 THEN printed := chr((x10 & 255)::int4);
+        ELSIF va < 0 OR va + x10 > {RAM_PAGES * 4096} THEN a := {M - 2};
+        ELSIF x16 = 0 THEN
           printed := '';
-          FOR k IN va .. va + x[10] - 1 LOOP
+          FOR k IN va .. va + x10 - 1 LOOP
             page := (k >> 12)::int4;
             {load_page('page')}
             printed := printed || chr(greatest(1, (mem[(k >> 2)::int4] >> ((k & 3) << 3)::int4) & 255)::int4);
           END LOOP;
-          b := x[10];
+          b := x10;
         ELSIF input <> '' THEN
-          b := least(x[10], length(input));
+          b := least(x10, length(input));
           FOR k IN va .. va + b - 1 LOOP
             page := (k >> 12)::int4;
             {load_page('page')}
@@ -320,47 +354,78 @@ def firmware():
           END IF;
           printed := '';
         END IF;
-      ELSIF x[17] = {0x53525354} THEN status := 'off'; stop := n;          -- power
-      ELSIF x[17] = 16 THEN
-        b := CASE x[16] WHEN 0 THEN 33554432 WHEN 1 THEN 20816
-          WHEN 3 THEN (x[10] IN (16, {0x54494D45}, {0x53525354}, {0x4442434E}))::int4 ELSE 0 END;
+      ELSIF x17 = {0x53525354} THEN status := 'off'; stop := n;          -- power
+      ELSIF x17 = 16 THEN
+        b := CASE x16 WHEN 0 THEN 33554432 WHEN 1 THEN 20816
+          WHEN 3 THEN (x10 IN (16, {0x54494D45}, {0x53525354}, {0x4442434E}))::int4 ELSE 0 END;
       ELSE a := {M - 1}; END IF;
-      x[10] := a; x[11] := b;"""
+      x10 := a; x11 := b;"""
 
 
-def cpu(compiled="", declare=""):
-    return f"""
-CREATE FUNCTION linux.cpu(m int, budget int8, until text, echo bool, idle_limit int8) RETURNS text LANGUAGE plpgsql
-SET plan_cache_mode = force_generic_plan AS $cpu$
+def cpu():
+    """The function's source, with holes the compiler fills: @DISPATCH@ @COLD@ @HEADS@ @USER_KEYS@ @USER_IDS@."""
+    regs = [f"x{r}" for r in range(1, 32)]
+    interpret = f"""
+      x := ARRAY[0::int8, {', '.join(regs)}];
+      <<interpreter>>
+      LOOP
+        IF profiling THEN i := (pc >> 2)::int4 + key_base; IF i BETWEEN 0 AND 2097151 THEN heat[i] := COALESCE(heat[i], 0) + 1; END IF; END IF;
+{interpreter()}
+        t := COALESCE(entry[(pc >> 2)::int4 + key_base], @COLD@);
+        EXIT WHEN t <> @COLD@ OR n >= deadline;
+      END LOOP;
+      {' '.join(f'x{r} := x[{r + 1}];' for r in range(1, 32))}
+      EXIT run WHEN why <> 0;"""
+    source = f"""
+CREATE OR REPLACE FUNCTION linux.cpu(m int, budget int8, until text, echo bool, idle_limit int8, profiling bool DEFAULT false) RETURNS text
+LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan AS $cpu$
 #variable_conflict use_variable
 <<cpu>>
 DECLARE
   -- Machine state, loaded from and saved to the machine table.
-  pc int8; x int8[]; prv int4; sstatus int8; sie int8; sip int8; stvec int8; sscratch int8; sepc int8; scause int8;
+  pc int8; prv int4; sstatus int8; sie int8; sip int8; stvec int8; sscratch int8; sepc int8; scause int8;
   stval int8; scounteren int8; satp int8; resv int8; n int8; skew int8; timecmp int8; input text; status text;
+  {' '.join(f'{r} int8 NOT NULL := 0;' for r in regs)}
   -- RAM in words, NULL where a page has not been loaded from the table yet.
   mem int8[] := array_fill(NULL::int8, ARRAY[{RAM_PAGES * 1024}], ARRAY[0]);
-  -- Virtual page to (physical word - virtual word), NULL where unknown: readable and writable. Second half is user mode.
-  tr int8[] := array_fill(NULL::int8, ARRAY[{2 * USER}], ARRAY[0]);
-  tw int8[] := array_fill(NULL::int8, ARRAY[{2 * USER}], ARRAY[0]);
-  filled int4[] := ARRAY[]::int4[];
+  -- Virtual page to (physical word - virtual word), NULL where unknown: kernel and user, reads and writes.
+  kr int4[] := array_fill(NULL::int4, ARRAY[1048576], ARRAY[0]); kw int4[] := kr;
+  ur int4[] := array_fill(NULL::int4, ARRAY[786432], ARRAY[0]);  uw int4[] := ur;
+  kfilled int4[] := ARRAY[]::int4[]; ufilled int4[] := ARRAY[]::int4[];
   dirty bool[] := array_fill(NULL::bool, ARRAY[{RAM_PAGES}], ARRAY[0]); dirty_list int4[] := ARRAY[]::int4[];
-  side int4; code_page int8 := -1; code_delta int8;
+  code_page int4 := -1; code_delta int4;
+  -- Compiled code: t is the trace to run next, entry maps an address to its trace.
+  t int4 := @COLD@; key_base int4;
+  head_key int4[] := @HEADS@;
+  user_key int4[] := @USER_KEYS@; user_id int4[] := @USER_IDS@;
+  page_first int4[] := array_fill(NULL::int4, ARRAY[1024], ARRAY[0]); page_last int4[] := page_first;
+  entry int4[] := array_fill(NULL::int4, ARRAY[2097152], ARRAY[0]); entered int4[] := ARRAY[]::int4[];
+  verified int4[] := array_fill(NULL::int4, ARRAY[{RAM_PAGES}], ARRAY[0]);
+  heat int4[]; seen int4[] := array_fill(NULL::int4, ARRAY[1024], ARRAY[0]);
+  w int4 NOT NULL := 0; {' '.join(f'a{r} int8 NOT NULL := 0;' for r in range(1, 101))}
+  {' '.join(f'b{r} int4 NOT NULL := 0;' for r in range(1, 61))}
   -- The current instruction.
-  ir int8; op int4; f3 int4; rd int4; a int8; b int8; v int8; va int8; pa int8; pte int8; csr int4; taken bool;
-  i int4; sh int4; page int4; kind int4; level int4; words int8[];
+  x int8[]; ir int8; op int4; f3 int4; rd int4; a int8; b int8; v int8; va int8; pa int8; pte int8; csr int4; taken bool;
+  i int4; j int4; sh int4; page int4; vpage int4; kind int4; words int8[];
   why int4 := 0; cause int8; tval int8;
   stop int8; deadline int8; timer_deadline int8; quiet_since int8; interrupts int8[] := ARRAY[]::int8[];
-  output text := ''; line text := ''; printed text := '';
-  {declare}
+  context text; output text := ''; line text := ''; printed text := '';
 BEGIN
-  SELECT t.pc, t.x, t.prv, t.sstatus, t.sie, t.sip, t.stvec, t.sscratch, t.sepc, t.scause, t.stval, t.scounteren,
-         t.satp, t.resv, t.n, t.skew, t.timecmp, t.input, t.status
-    INTO STRICT pc, x, prv, sstatus, sie, sip, stvec, sscratch, sepc, scause, stval, scounteren,
-         satp, resv, n, skew, timecmp, input, status
+  SELECT t.pc, t.prv, t.sstatus, t.sie, t.sip, t.stvec, t.sscratch, t.sepc, t.scause, t.stval, t.scounteren,
+         t.satp, t.resv, t.n, t.skew, t.timecmp, t.input, t.status, {', '.join(f't.x[{r}]' for r in range(1, 32))}
+    INTO STRICT pc, prv, sstatus, sie, sip, stvec, sscratch, sepc, scause, stval, scounteren,
+         satp, resv, n, skew, timecmp, input, status, {', '.join(regs)}
     FROM linux.machine t WHERE t.id = m FOR UPDATE;
   IF status = 'off' THEN RAISE 'machine % is off', m; END IF;
-  side := CASE prv WHEN 0 THEN {USER} ELSE 0 END;
+  IF profiling THEN heat := array_fill(NULL::int4, ARRAY[2097152], ARRAY[0]); END IF;
+  FOR i IN 1 .. cardinality(head_key) LOOP
+    IF head_key[i] >= 1048576 THEN entry[head_key[i]] := i; END IF;
+  END LOOP;
+  FOR i IN 1 .. cardinality(user_key) LOOP
+    page := user_key[i] >> 10;
+    page_first[page] := COALESCE(page_first[page], i); page_last[page] := i;
+  END LOOP;
+  key_base := CASE prv WHEN 1 THEN {KERNEL_KEY} ELSE 0 END;
   stop := n + budget;
   quiet_since := n + skew;
   LOOP
@@ -376,7 +441,8 @@ BEGIN
       IF (ir >> 15) & 31 = 0 THEN {FLUSH}
       ELSE
         i := (a >> 12)::int4;
-        tr[i] := NULL; tw[i] := NULL; tr[i + {USER}] := NULL; tw[i + {USER}] := NULL;
+        kr[i] := NULL; kw[i] := NULL;
+        IF i < 786432 THEN ur[i] := NULL; uw[i] := NULL; END IF;
         IF code_page = i THEN code_page := -1; END IF;
       END IF;
     ELSIF why = {SATP} THEN {FLUSH}
@@ -384,9 +450,10 @@ BEGIN
     IF why = {TRAP} THEN
       sepc := pc; scause := cause; stval := tval;
       sstatus := (sstatus & ~290::int8) | ((sstatus & 2) << 4) | (prv << 8);
-      prv := 1; side := 0; code_page := -1;
+      prv := 1; key_base := {KERNEL_KEY}; code_page := -1;
       pc := stvec & ~3::int8;
     END IF;
+    IF why > {MISS} THEN t := COALESCE(entry[(pc >> 2)::int4 + key_base], @COLD@); END IF;
     why := 0;
     EXIT WHEN n >= stop;
     timer_deadline := CASE WHEN sie & 32 <> 0 THEN least(stop, timecmp - skew) ELSE stop END;
@@ -399,24 +466,42 @@ BEGIN
       END IF;
     ELSE deadline := stop; END IF;
 
-    <<run>>
-    LOOP
-      EXIT WHEN n >= deadline;
-{compiled}
-{interpreter()}
-    END LOOP;
+    BEGIN
+      <<run>>
+      LOOP
+        EXIT WHEN n >= deadline;
+@DISPATCH@
+      END LOOP;
+      IF t <> @COLD@ THEN
+        i := head_key[t];
+        pc := CASE WHEN i >= 1048576 THEN (i - {KERNEL_KEY})::int8 << 2 ELSE i::int8 << 2 END;
+      END IF;
+    EXCEPTION WHEN null_value_not_allowed THEN
+      -- Compiled code touched an address with no known translation. The interpreter takes over at that instruction.
+      GET STACKED DIAGNOSTICS context = PG_EXCEPTION_CONTEXT;
+      SELECT s.resume INTO v FROM linux.site s WHERE s.version = @VERSION@ AND s.line = substring(context FROM 'line (\\d+)')::int4;
+      IF NOT FOUND THEN RAISE; END IF;
+      n := n + (v >> 32); pc := v & {M}; t := @COLD@;
+    END;
   END LOOP;
 
-  UPDATE linux.machine t SET pc = cpu.pc, x = cpu.x, prv = cpu.prv, sstatus = cpu.sstatus, sie = cpu.sie, sip = cpu.sip,
+  UPDATE linux.machine t SET pc = cpu.pc, prv = cpu.prv, sstatus = cpu.sstatus, sie = cpu.sie, sip = cpu.sip,
     stvec = cpu.stvec, sscratch = cpu.sscratch, sepc = cpu.sepc, scause = cpu.scause, stval = cpu.stval,
     scounteren = cpu.scounteren, satp = cpu.satp, resv = cpu.resv, n = cpu.n, skew = cpu.skew, timecmp = cpu.timecmp,
-    input = cpu.input, status = cpu.status WHERE t.id = m;
+    input = cpu.input, status = cpu.status, x[0:31] = ARRAY[0::int8, {', '.join(regs)}] WHERE t.id = m;
   INSERT INTO linux.ram
-    SELECT m, p, array_agg(mem[(p << 10) + w] ORDER BY w) FROM unnest(dirty_list) p, generate_series(0, 1023) w GROUP BY p
+    SELECT m, q.saved, ARRAY(SELECT mem[g] FROM generate_series(q.saved << 10, (q.saved << 10) + 1023) g) FROM unnest(dirty_list) q(saved)
     ON CONFLICT ON CONSTRAINT ram_pkey DO UPDATE SET data = excluded.data;
   INSERT INTO linux.interrupt SELECT m, u FROM unnest(interrupts) u;
   IF output <> '' THEN INSERT INTO linux.console (machine, n, output) VALUES (m, cpu.n, cpu.output); END IF;
   IF echo AND line <> '' THEN RAISE INFO '%', replace(line, E'\\r', ''); END IF;
+  IF profiling THEN
+    INSERT INTO linux.heat AS h SELECT q.at, heat[q.at] FROM generate_series(0, 2097151) q(at) WHERE heat[q.at] IS NOT NULL
+      ON CONFLICT ON CONSTRAINT heat_pkey DO UPDATE SET fresh = h.fresh + excluded.fresh;
+    INSERT INTO linux.code SELECT q.at, ARRAY(SELECT mem[g] FROM generate_series(seen[q.at] << 10, (seen[q.at] << 10) + 1023) g)
+      FROM generate_series(0, 1023) q(at) WHERE seen[q.at] IS NOT NULL ON CONFLICT DO NOTHING;
+  END IF;
   RETURN output;
 END $cpu$;
 """
+    return source, interpret

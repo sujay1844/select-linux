@@ -17,13 +17,15 @@ def pages(blob, at):
 
 
 images = [("kernel", 0), ("initrd", RAM // 2), ("machine.dtb", RAM - 65536)]
-out = [(here / "schema.sql").read_text(), cpu.cpu()]
+out = [(here / "schema.sql").read_text()]
+for name, body in zip(("cpu", "interpreter"), cpu.cpu()):
+    out.append(f"INSERT INTO linux.source VALUES ('{name}', $source${body}$source$);")
 out.append("COPY linux.firmware (page, data) FROM stdin;")
 for name, at in images:
     for page, words in pages((guest / name).read_bytes(), at):
         out.append(f"{page}\t{{{','.join(map(str, words))}}}")
 out.append("\\.\n")
-out.append((here / "api.sql").read_text())
+out += [(here / "jit.sql").read_text(), (here / "api.sql").read_text()]
 dist = here.parent / "dist"
 dist.mkdir(exist_ok=True)
 (dist / "linux.sql").write_text("\n".join(out))
