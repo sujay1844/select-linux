@@ -232,20 +232,22 @@ BEGIN
       j := (ir >> 27) & 31;
       nv := CASE WHEN op = 3 OR op = 47 AND j = 2 THEN rmem ELSE wmem END;
       at := CASE WHEN base IS NULL THEN format('%s + %s[%s]', off >> 2, nv, off >> 12) ELSE linux.locate(base, off, nv) END;
-      -- Will this base be used again nearby? Then look the page up once, checking that all the uses are in that page.
+      -- Will this base be used again nearby? Then look the page up once, checking that all the uses are in that page,
+      -- or in pages that are neighbours in RAM too, as the kernel's are. If not, that is a slow page fault, so programs
+      -- only share between uses close enough together to make it rare.
       IF near IS NULL AND base = 'x' || rs1 AND op <> 47 AND f3 = 2 THEN
         low := imm; high := imm; uses := 1;
         FOR j IN i + 1 .. len LOOP
           IF irs[j] & 127 = op AND (irs[j] >> 12) & 7 = 2 AND (irs[j] >> 15) & 31 = rs1 THEN
             n := CASE op WHEN 3 THEN (irs[j] >> 20 # 2048) - 2048 ELSE ((((irs[j] >> 25) << 5) | ((irs[j] >> 7) & 31)) # 2048) - 2048 END;
-            uses := uses + 1; low := least(low, n); high := greatest(high, n);
+            IF keys[1] >= 1048576 OR n BETWEEN low - 16 AND high + 16 THEN uses := uses + 1; low := least(low, n); high := greatest(high, n); END IF;
           END IF;
           EXIT WHEN writes[j] = rs1;
         END LOOP;
         IF uses >= 3 - (op = 35)::int THEN
           nears := nears + 1; near := 'b' || nears;
           at := linux.locate(base, low, nv);
-          IF low < high THEN at := format('CASE WHEN ((%1$s + %2$s) # (%1$s + %3$s)) < 4096 THEN %4$s END', base, low, high, at); END IF;
+          IF low < high THEN at := format('CASE WHEN ((%1$s + %2$s) # (%1$s + %3$s)) < 4096 OR %5$s[((%1$s + %2$s) >> 12)::int4] = %5$s[((%1$s + %3$s) >> 12)::int4] THEN %4$s END', base, low, high, at, nv); END IF;
           body := body || format('%s := %s;%s', near, at, mark);
           IF op = 3 THEN near_load[rs1] := near; load_low[rs1] := low; load_high[rs1] := high;
           ELSE near_store[rs1] := near; store_low[rs1] := low; store_high[rs1] := high; END IF;

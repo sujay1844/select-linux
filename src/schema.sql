@@ -24,7 +24,8 @@ CREATE TABLE machine (
   skew      int8 NOT NULL DEFAULT 0,              -- clock ticks skipped while idle
   timecmp   int8 NOT NULL DEFAULT 4611686018427387904,
   input     text NOT NULL DEFAULT '',             -- typed, not yet read
-  status    text NOT NULL DEFAULT 'off'
+  status    text NOT NULL DEFAULT 'off',
+  moment    int  NOT NULL DEFAULT 0               -- the latest moment you can go back to
 );
 
 -- Physical memory, 4 KB pages of 1024 words. Missing pages are zero.
@@ -34,7 +35,9 @@ CREATE TABLE ram (
   data    int8[] NOT NULL,
   PRIMARY KEY (machine, page)
 );
-ALTER TABLE ram ALTER data SET COMPRESSION lz4;
+DO $$ BEGIN
+  IF (SELECT 'lz4' = ANY(enumvals) FROM pg_settings WHERE name = 'default_toast_compression') THEN ALTER TABLE linux.ram ALTER data SET COMPRESSION lz4; END IF;
+END $$;
 
 CREATE TABLE console (
   machine int NOT NULL REFERENCES machine ON DELETE CASCADE,
@@ -42,6 +45,24 @@ CREATE TABLE console (
   n       int8 NOT NULL,
   output  text NOT NULL,
   PRIMARY KEY (machine, seq)
+);
+
+-- Moments a machine can go back to: the CPU as it was, and the old contents of each page changed since (NULL: no such page).
+CREATE TABLE moment (
+  machine int NOT NULL REFERENCES machine ON DELETE CASCADE,
+  moment  int NOT NULL,
+  at      timestamptz NOT NULL DEFAULT clock_timestamp(),
+  keys    text NOT NULL,                          -- what was typed next
+  cpu     machine NOT NULL,
+  PRIMARY KEY (machine, moment)
+);
+CREATE TABLE past (
+  machine int NOT NULL,
+  moment  int NOT NULL,
+  page    int NOT NULL,
+  data    int8[],
+  PRIMARY KEY (machine, moment, page),
+  FOREIGN KEY (machine, moment) REFERENCES moment ON DELETE CASCADE
 );
 
 -- When timer interrupts were taken: enough to repeat a run exactly.

@@ -65,6 +65,7 @@ END $$;
 CREATE OR REPLACE FUNCTION linux.type(keys text, name text DEFAULT 'linux', patience int DEFAULT 3) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE m int := linux.id(name);
 BEGIN
+  PERFORM linux.remember(m, keys);
   UPDATE linux.machine SET input = input || linux.to_bytes(keys) WHERE id = m;
   RETURN linux.cpu(m, 100000000000, ' # ', false, patience * 10000000::int8);
 END $$;
@@ -77,16 +78,21 @@ BEGIN
   RETURN QUERY SELECT l FROM unnest(lines[2 + regexp_count(command, E'\n') : cardinality(lines) - 1]) l;
 END $$;
 
--- Copy a machine, running programs and all.
-CREATE OR REPLACE FUNCTION linux.clone(source text, name text) RETURNS int LANGUAGE plpgsql AS $$
+-- Copy a machine, running programs and all, as it is now or as it was just before a moment in linux.history.
+CREATE OR REPLACE FUNCTION linux.clone(source text, name text, moment int DEFAULT NULL) RETURNS int LANGUAGE plpgsql AS $$
 DECLARE r linux.machine; original int := linux.id(source);
 BEGIN
   SELECT * INTO r FROM linux.machine WHERE id = original;
   r.id := nextval(pg_get_serial_sequence('linux.machine', 'id'));
   r.name := name;
+  r.moment := 0;
   INSERT INTO linux.machine VALUES (r.*);
   INSERT INTO linux.ram SELECT r.id, page, data FROM linux.ram WHERE machine = original;
   INSERT INTO linux.console (machine, n, output) SELECT r.id, n, output FROM linux.console WHERE machine = original ORDER BY seq;
   INSERT INTO linux.interrupt SELECT r.id, n FROM linux.interrupt WHERE machine = original;
+  INSERT INTO linux.moment SELECT r.id, t.moment, t.at, t.keys, t.cpu FROM linux.moment t WHERE t.machine = original;
+  INSERT INTO linux.past SELECT r.id, p.moment, p.page, p.data FROM linux.past p WHERE p.machine = original;
+  UPDATE linux.machine t SET moment = (SELECT o.moment FROM linux.machine o WHERE o.id = original) WHERE t.id = r.id;
+  IF moment IS NOT NULL THEN PERFORM linux.rewind(moment, name); END IF;
   RETURN r.id;
 END $$;

@@ -34,8 +34,8 @@ def mark_dirty(page):
 
 
 FLUSH = """
-        FOREACH i IN ARRAY kfilled LOOP kr[i] := NULL; kw[i] := NULL; END LOOP;
-        FOREACH i IN ARRAY ufilled LOOP ur[i] := NULL; uw[i] := NULL; END LOOP;
+        FOREACH i IN ARRAY kfilled LOOP kr[i] := NULL; kw[i] := NULL; xr[i] := NULL; END LOOP;
+        FOREACH i IN ARRAY ufilled LOOP ur[i] := NULL; uw[i] := NULL; xr[i] := NULL; END LOOP;
         FOREACH i IN ARRAY entered LOOP entry[i] := NULL; END LOOP;
         kfilled := ARRAY[]::int4[]; ufilled := ARRAY[]::int4[]; entered := ARRAY[]::int4[]; code_page := -1;"""
 
@@ -109,8 +109,12 @@ def interpreter():
     return f"""
       LOOP
         IF pc >> 12 <> code_page THEN
-          why := {MISS}; kind := 2; va := pc;
-          EXIT interpreter;
+          code_page := (pc >> 12)::int4;
+          code_delta := CASE WHEN prv = (code_page >= 786432)::int4 THEN xr[code_page] END;
+          IF code_delta IS NULL THEN
+            why := {MISS}; kind := 2; va := pc;
+            EXIT interpreter;
+          END IF;
         END IF;
         ir := mem[((pc >> 2) + code_delta)::int4];
         n := n + 1;
@@ -253,6 +257,10 @@ ENTER_PAGE = f"""
             seen[vpage] := page;"""
 
 
+# Linux never moves its direct map of RAM, so those translations can outlive a flush.
+REMEMBER_KERNEL = f"ELSIF satp < {S} OR vpage < 786432 OR vpage >= {786432 + RAM_PAGES} THEN kfilled := kfilled || vpage; END IF;"
+
+
 def walk():
     """Translate va through the page tables, then either fill the translation arrays or trap."""
     return f"""
@@ -290,6 +298,8 @@ def walk():
           IF prv = 0 AND vpage < 1024 THEN
             {ENTER_PAGE}
           END IF;
+          xr[vpage] := code_delta;
+          IF prv = 0 THEN ufilled := ufilled || vpage; {REMEMBER_KERNEL}
         ELSE
           i := (page - vpage) << 10;
           IF kind = 1 THEN
@@ -297,6 +307,7 @@ def walk():
             IF verified[page] IS NOT NULL THEN                -- compiled code is being overwritten
               verified[page] := NULL;
               FOREACH j IN ARRAY entered LOOP entry[j] := NULL; END LOOP;
+              FOREACH j IN ARRAY ufilled LOOP xr[j] := NULL; END LOOP;
               entered := ARRAY[]::int4[];
               code_page := -1;
             END IF;
@@ -306,8 +317,7 @@ def walk():
             ufilled := ufilled || vpage;
           ELSE
             kr[vpage] := i; IF kind = 1 THEN kw[vpage] := i; END IF;
-            -- Linux never moves its direct map of RAM, so those entries can outlive a flush.
-            IF satp < {S} OR vpage < 786432 OR vpage >= {786432 + RAM_PAGES} THEN kfilled := kfilled || vpage; END IF;
+            {REMEMBER_KERNEL.replace("ELSIF", "IF", 1)}
           END IF;
         END IF;
       END IF;"""
@@ -394,8 +404,8 @@ DECLARE
   stval int8; scounteren int8; satp int8; resv int8; n int8; skew int8; timecmp int8; input text; status text;
   -- RAM in words, NULL where a page has not been loaded from the table yet.
   mem int8[] := array_fill(NULL::int8, ARRAY[{RAM_PAGES * 1024}], ARRAY[0]);
-  -- Virtual page to (physical word - virtual word), NULL where unknown: kernel and user, reads and writes.
-  kr int4[] := array_fill(NULL::int4, ARRAY[1048576], ARRAY[0]); kw int4[] := kr;
+  -- Virtual page to (physical word - virtual word), NULL where unknown: kernel and user, reads and writes, and code.
+  kr int4[] := array_fill(NULL::int4, ARRAY[1048576], ARRAY[0]); kw int4[] := kr; xr int4[] := kr;
   ur int4[] := array_fill(NULL::int4, ARRAY[786432], ARRAY[0]);  uw int4[] := ur;
   kfilled int4[] := ARRAY[]::int4[]; ufilled int4[] := ARRAY[]::int4[];
   dirty bool[] := array_fill(NULL::bool, ARRAY[{RAM_PAGES}], ARRAY[0]); dirty_list int4[] := ARRAY[]::int4[];
@@ -454,7 +464,7 @@ BEGIN
       IF (ir >> 15) & 31 = 0 THEN {FLUSH}
       ELSE
         i := (a >> 12)::int4;
-        kr[i] := NULL; kw[i] := NULL;
+        kr[i] := NULL; kw[i] := NULL; xr[i] := NULL;
         IF i < 786432 THEN ur[i] := NULL; uw[i] := NULL; END IF;
         IF code_page = i THEN code_page := -1; END IF;
       END IF;
