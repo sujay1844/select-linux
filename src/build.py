@@ -1,5 +1,5 @@
 """Writes dist/linux.sql: the whole computer in one file that psql can load into a stock PostgreSQL."""
-import struct
+import base64, struct
 from pathlib import Path
 
 import cpu
@@ -46,4 +46,10 @@ out += [(here / "jit.sql").read_text(), (here / "api.sql").read_text(), (here / 
 dist = here.parent / "dist"
 dist.mkdir(exist_ok=True)
 (dist / "linux.sql").write_text("\n".join(out))
+sqlite = guest / "sqlite3"
+if sqlite.exists():
+    (dist / "sqlite.sql").write_text(f"""-- SQLite, for the Linux in your PostgreSQL. Boots the machine first if there isn't one.
+SELECT linux.boot(quiet => true) WHERE NOT EXISTS (SELECT FROM linux.machine WHERE name = 'linux');
+INSERT INTO linux.files (path, permissions, content) VALUES ('/bin/sqlite3', '755', decode('{base64.b64encode(sqlite.read_bytes()).decode()}', 'base64'));
+""")
 print(f"dist/linux.sql {(dist / 'linux.sql').stat().st_size / 1e6:.1f} MB")

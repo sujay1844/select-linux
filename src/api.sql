@@ -67,10 +67,15 @@ END $$;
 
 -- Run a shell command and return its output, one row per line.
 CREATE OR REPLACE FUNCTION linux.sh(command text, name text DEFAULT 'linux') RETURNS SETOF text LANGUAGE plpgsql AS $$
-DECLARE lines text[] := string_to_array(replace(linux.type(command || E'\n', name, 4000), E'\r', ''), E'\n');
+DECLARE screen text := replace(linux.type(command || E'\n', name, 4000), E'\r', ''); at int := 1; c text;
 BEGIN
-  -- The first line is the command being typed, and the last is the next prompt.
-  RETURN QUERY SELECT l FROM unnest(lines[2 + length(command) - length(replace(command, E'\n', '')) : cardinality(lines) - 1]) l;
+  -- The screen starts with the command being typed, wrapped at its right edge, and ends with the next prompt.
+  FOREACH c IN ARRAY string_to_array(command, NULL) LOOP
+    IF c = E'\n' THEN at := at + CASE substr(screen, at, 3) WHEN E'\n> ' THEN 3 ELSE 1 END;
+    ELSE at := at + (substr(screen, at, 1) = E'\n')::int + 1; END IF;
+  END LOOP;
+  screen := regexp_replace(substr(screen, at), E'^\n+', '');
+  RETURN QUERY SELECT l FROM string_to_table(left(screen, -strpos(reverse(screen), E'\n')), E'\n') l WHERE strpos(screen, E'\n') > 0;
 END $$;
 
 -- Copy a machine, running programs and all, as it is now or as it was just before a moment in linux.history.

@@ -10,6 +10,10 @@ BEGIN RETURN CASE WHEN got IS NOT DISTINCT FROM wanted THEN 'ok   ' || name ELSE
 CREATE FUNCTION pg_temp.sh(command text, m text DEFAULT 'smoke') RETURNS text LANGUAGE sql AS $$ SELECT string_agg(l, E'\n') FROM linux.sh(command, m) l $$;
 SELECT pg_temp.is('sh', pg_temp.sh('echo hello; uname -m'), E'hello\nriscv32');
 SELECT pg_temp.is('several lines', pg_temp.sh(E'for i in 1 2\ndo echo $i\ndone'), E'1\n2');
+SELECT pg_temp.is('long command', pg_temp.sh('echo ' || repeat('0123456789 ', 20) || '| wc -w'), '20');
+SELECT pg_temp.is('wraps at the edge', pg_temp.sh('echo ' || repeat('a', 71)), repeat('a', 71));
+SELECT pg_temp.is('no output', (SELECT count(*) FROM linux.sh('true', 'smoke'))::text, '0');
+SELECT pg_temp.is('here document', pg_temp.sh(E'cat <<END\na\n\nb\nEND'), E'a\n\nb');
 SELECT pg_temp.is('unicode', pg_temp.sh('echo "naïve ☃ 🐘"'), 'naïve ☃ 🐘');
 SELECT pg_temp.is('arithmetic', pg_temp.sh($$awk 'BEGIN {printf "%.6f %d\n", exp(1) * 100 / 7, 2^31 % 1000}'$$), '38.832598 648');
 SELECT pg_temp.is('md5', pg_temp.sh('seq 1 1000 | md5sum'), md5((SELECT string_agg(g || E'\n', '' ORDER BY g) FROM generate_series(1, 1000) g)) || '  -');
@@ -27,9 +31,9 @@ SELECT linux.clone('smoke', 'smoke twin') AS x \gset
 SELECT pg_temp.sh('x=original') AS x \gset
 SELECT pg_temp.is('clone', pg_temp.sh('echo $x', 'smoke twin') || pg_temp.sh('echo $x'), 'beforeoriginal');
 SELECT pg_temp.sh('sleep 1000 &') AS x \gset
-SELECT pg_temp.is('processes', (SELECT string_agg(command, ',') FROM linux.processes WHERE machine = 'smoke' AND memory > 0), 'sh,sleep 1000');
+SELECT pg_temp.is('processes', (SELECT string_agg(command, ',') FROM linux.processes WHERE machine = 'smoke' AND memory > 0 AND pid > 1), 'sh,sleep 1000');
 DELETE FROM linux.processes WHERE machine = 'smoke' AND command = 'sleep 1000';
-SELECT pg_temp.is('kill', (SELECT string_agg(command, ',') FROM linux.processes WHERE machine = 'smoke' AND memory > 0), 'sh');
+SELECT pg_temp.is('kill', (SELECT string_agg(command, ',') FROM linux.processes WHERE machine = 'smoke' AND memory > 0 AND pid > 1), 'sh');
 INSERT INTO linux.files (machine, path, content) VALUES ('smoke', '/tmp/it''s', convert_to(repeat('new ', 2000), 'UTF8'));
 SELECT pg_temp.is('insert file', pg_temp.sh('wc -c < "/tmp/it''s"'), '8000');
 UPDATE linux.files SET content = 'changed' WHERE machine = 'smoke' AND path = '/tmp/it''s';

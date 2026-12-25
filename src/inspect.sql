@@ -156,10 +156,12 @@ BEGIN
   IF TG_OP = 'INSERT' THEN
     NEW.machine := COALESCE(NEW.machine, 'linux');
     PERFORM linux.write_file(NEW.path, COALESCE(NEW.content, ''), NEW.machine);
+    IF NEW.permissions IS NOT NULL THEN PERFORM linux.sh(format('chmod %s %s', linux.quote(NEW.permissions), linux.quote(NEW.path)), NEW.machine); END IF;
     RETURN NEW;
   END IF;
   IF NEW.path <> OLD.path THEN PERFORM linux.sh(format('mv %s %s', linux.quote(OLD.path), linux.quote(NEW.path)), OLD.machine); END IF;
   IF NEW.content IS DISTINCT FROM OLD.content THEN PERFORM linux.write_file(NEW.path, NEW.content, OLD.machine); END IF;
+  IF NEW.permissions <> OLD.permissions THEN PERFORM linux.sh(format('chmod %s %s', linux.quote(NEW.permissions), linux.quote(NEW.path)), OLD.machine); END IF;
   RETURN NEW;
 END $$;
 CREATE OR REPLACE FUNCTION linux.quote(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT '''' || replace(t, '''', '''\''''') || '''' $$;

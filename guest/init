@@ -7,4 +7,4 @@ cd /root
 date -s "@$epoch" >/dev/null
 unset epoch
 cat /etc/motd
-exec setsid sh -c 'exec sh </dev/hvc0 >/dev/hvc0 2>&1'
+while :; do setsid sh -c 'exec sh </dev/hvc0 >/dev/hvc0 2>&1'; done
