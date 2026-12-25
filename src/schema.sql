@@ -66,3 +66,11 @@ CREATE TABLE source (name text PRIMARY KEY, body text NOT NULL);
 
 -- Lines of the compiled function where a page fault can happen, and where to resume.
 CREATE TABLE site (version int, line int, resume int8 NOT NULL, PRIMARY KEY (version, line));
+
+-- Inside the machine text is bytes. Outside it is UTF-8. Bytes are kept as the characters 1 to 255.
+CREATE FUNCTION to_bytes(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT convert_from(convert_to(t, 'UTF8'), 'LATIN1') $$;
+CREATE FUNCTION from_bytes(t text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  RETURN convert_from(convert_to(t, 'LATIN1'), 'UTF8');
+EXCEPTION WHEN character_not_in_repertoire OR untranslatable_character THEN RETURN t;
+END $$;

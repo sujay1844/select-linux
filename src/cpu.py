@@ -347,9 +347,8 @@ def firmware():
           output := output || printed;
           quiet_since := n + skew;
           line := line || printed;
-          IF until <> '' AND input = '' AND right(output, length(until)) = until THEN stop := n; END IF;
           IF echo AND strpos(line, E'\\n') > 0 THEN
-            RAISE INFO '%', rtrim(replace(line, E'\\r', ''), E'\\n');
+            RAISE INFO '%', rtrim(replace(linux.from_bytes(line), E'\\r', ''), E'\\n');
             line := '';
           END IF;
           printed := '';
@@ -434,7 +433,7 @@ BEGIN
     ELSIF why = {SBI} THEN {firmware()}
     ELSIF why = {WFI} THEN
       pc := pc + 4;
-      IF timecmp = {NEVER} OR n + skew - quiet_since > idle_limit THEN stop := n;
+      IF timecmp = {NEVER} OR n + skew - quiet_since > idle_limit OR (until <> '' AND input = '' AND right(output, length(until)) = until) THEN stop := n;
       ELSIF n - 1 + skew < timecmp THEN skew := timecmp - n + 1; END IF;
     ELSIF why = {SFENCE} THEN
       pc := pc + 4;
@@ -493,6 +492,7 @@ BEGIN
     SELECT m, q.saved, ARRAY(SELECT mem[g] FROM generate_series(q.saved << 10, (q.saved << 10) + 1023) g) FROM unnest(dirty_list) q(saved)
     ON CONFLICT ON CONSTRAINT ram_pkey DO UPDATE SET data = excluded.data;
   INSERT INTO linux.interrupt SELECT m, u FROM unnest(interrupts) u;
+  output := linux.from_bytes(output);
   IF output <> '' THEN INSERT INTO linux.console (machine, n, output) VALUES (m, cpu.n, cpu.output); END IF;
   IF echo AND line <> '' THEN RAISE INFO '%', replace(line, E'\\r', ''); END IF;
   IF profiling THEN

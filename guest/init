@@ -1,9 +1,8 @@
 #!/bin/sh
 mount -t proc proc /proc
-mount -t sysfs sysfs /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs tmpfs /tmp
 export PATH=/bin HOME=/root TERM=vt100 PS1='\w # '
 cd /root
 cat /etc/motd
-exec setsid cttyhack sh
+exec setsid sh -c 'exec sh </dev/hvc0 >/dev/hvc0 2>&1'

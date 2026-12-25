@@ -5,7 +5,6 @@ cat > rootfs.list <<LIST
 dir /dev 755 0 0
 nod /dev/console 600 0 0 c 5 1
 dir /proc 755 0 0
-dir /sys 755 0 0
 dir /tmp 1777 0 0
 dir /root 700 0 0
 dir /etc 755 0 0
