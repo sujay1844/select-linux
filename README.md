@@ -104,7 +104,7 @@ The first boot I got took 20 seconds and 44 million instructions. The database n
 
 [`ref/emu.c`](ref/emu.c) is a second implementation of the same machine, in C, and it exists only to disagree. [`test/compare.py`](test/compare.py) runs both and compares every register along the way and all 32 MB of RAM at the end. It covers the boot and sessions with floating point, signals, pipes and random data. The same kernel and disk also boot in QEMU.
 
-I have tested PostgreSQL 14, 16 and 17, on macOS and Linux, installed by an ordinary user. I have not tried it on a hosted service yet.
+I have tested PostgreSQL 14 to 19, on macOS and Linux, installed by an ordinary user. I have not tried it on a hosted service yet.
 
 ## Limits
 
