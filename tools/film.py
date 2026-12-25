@@ -3,24 +3,25 @@ import fcntl, json, os, pty, re, select, struct, sys, termios, time
 
 W, H = 104, 25
 PG, SH, GUEST = r"\w+=[*]?>\S* $", r"\$\S* $", r"~ # $"
+CLEAR = (r"\! clear", PG)
 SCRIPT = [
-    ("say", "A stock PostgreSQL. No settings changed."), ("run", "psql", PG), ("run", r"\dx", PG), ("wait", 1.5),
-    ("say", "One SQL file, as an ordinary user."), ("run", r"\i linux.sql", PG), ("wait", 1),
-    ("say", "Now boot Linux."), ("run", "SELECT * FROM linux;", PG, "The CPU is a PL/pgSQL function. The RAM is a table."), ("wait", 3),
-    ("say", "It has transactions."), ("run", r"\! clear", PG), ("run", "BEGIN;", PG), ("run", "SELECT linux.sh('rm -rf /bin /etc');", PG), ("run", "SELECT linux.sh('cat /etc/motd');", PG), ("wait", 1.2),
+    ("scene", "A stock PostgreSQL. No settings changed."), ("run", "psql", PG), ("run", r"\dx", PG), ("wait", 1.5),
+    ("scene", "One SQL file, as an ordinary user."), ("run", r"\i linux.sql", PG), ("wait", 1),
+    ("scene", "Now boot Linux."), ("run", "SELECT * FROM linux;", PG, "The CPU is a PL/pgSQL function. The RAM is a table."), ("wait", 3),
+    ("scene", "It has transactions.", CLEAR), ("run", "BEGIN;", PG), ("run", "SELECT linux.sh('rm -rf /bin /etc');", PG), ("run", "SELECT linux.sh('cat /etc/motd');", PG), ("wait", 1.2),
     ("run", "ROLLBACK;", PG), ("run", "SELECT linux.sh('cat /etc/motd');", PG), ("wait", 2),
-    ("say", "Copy a running computer. The twin keeps its own memory."), ("run", r"\! clear", PG), ("run", "SELECT linux.sh('x=42');", PG), ("run", "SELECT linux.clone('linux', 'twin');", PG),
+    ("scene", "Copy a running computer. The twin keeps its own memory.", CLEAR), ("run", "SELECT linux.sh('x=42');", PG), ("run", "SELECT linux.clone('linux', 'twin');", PG),
     ("run", "SELECT linux.sh('x=99; echo $x');", PG), ("run", "SELECT linux.sh('echo $x', 'twin');", PG), ("wait", 2),
-    ("say", "Processes are rows. DELETE is kill -9."), ("run", r"\! clear", PG), ("run", "SELECT linux.sh('sleep 1000 &');", PG),
+    ("scene", "Processes are rows. DELETE is kill -9.", CLEAR), ("run", "SELECT linux.sh('sleep 1000 &');", PG),
     ("run", "SELECT pid, state, command FROM linux.processes WHERE machine = 'linux' AND memory > 0;", PG), ("wait", 1),
     ("run", "DELETE FROM linux.processes WHERE command = 'sleep 1000';", PG),
     ("run", "SELECT pid, state, command FROM linux.processes WHERE machine = 'linux' AND memory > 0;", PG), ("wait", 1.5),
-    ("say", "Hot machine code is compiled to SQL, by a compiler written in SQL."), ("run", r"\! clear", PG), ("run", "SELECT body FROM linux.trace WHERE key = 17371;", PG), ("wait", 4),
-    ("say", "Install SQLite in it, with an INSERT."), ("run", r"\! clear", PG), ("run", r"\i sqlite.sql", PG),
+    ("scene", "Hot machine code is compiled to SQL, by a compiler written in SQL.", CLEAR), ("run", "SELECT body FROM linux.trace WHERE key = 17371;", PG), ("wait", 4),
+    ("scene", "Install SQLite in it, with an INSERT.", CLEAR), ("run", r"\i sqlite.sql", PG),
     ("run", "SELECT linux.sh($$sqlite3 :memory: \"SELECT 'a database, on Linux, in a database'\"$$);", PG), ("wait", 2.5),
-    ("say", "Or log in. This is vi, on Linux, in PostgreSQL."), ("run", r"\q", SH), ("run", "clear; ./terminal.py", GUEST), ("run", "vi hello.sh", r"hello.sh.*"), ("wait", 0.6),
+    ("scene", "Or log in. This is vi, on Linux, in PostgreSQL.", (r"\q", SH), ("clear", SH)), ("run", "./terminal.py", GUEST), ("run", "vi hello.sh", r"hello.sh.*"), ("wait", 0.6),
     ("keys", "i"), ("keys", "echo \"Hello from $(uname -sm)\""), ("wait", 0.6), ("keys", "\x1b"), ("run", ":wq", GUEST), ("run", "sh hello.sh", GUEST), ("wait", 1),
-    ("run", "top", r"Load average[\s\S]*Load average", "And top."), ("wait", 1.5), ("keys", "q"), ("wait", 1.5),
+    ("scene", "And this is top.", ("clear", GUEST)), ("run", "top", r"Load average[\s\S]*Load average"), ("wait", 1.5), ("keys", "q"), ("wait", 1.5),
 ]
 pid, fd = pty.fork()
 if pid == 0:
@@ -40,18 +41,24 @@ def watch(seconds, stop=None):
     if stop: sys.exit(f"never saw {stop!r} in {seen[-800:]!r}")
 
 
-def say(text): events.append((time.time() - start, "say", text))
+def mark(kind, text=""): events.append((time.time() - start, kind, text))
+
+
+def run(command, stop, note=None):
+    for c in command: os.write(fd, c.encode()); watch(0.03 if stop != GUEST else 0.08)
+    if note: mark("note", note)
+    watch(0.25); os.write(fd, b"\r"); watch(40, stop); watch(0.4)
 
 
 watch(5, SH)
 for step, value, *rest in SCRIPT:
-    if step == "say": say(value); watch(1.1)
+    if step == "scene":
+        mark("scene", value)
+        for command in rest: run(*command)
+        mark("ready"); watch(0.3)
     elif step == "wait": watch(value)
-    elif step == "keys":
-        for c in value: os.write(fd, c.encode()); watch(0.09)
+    elif step == "run": run(value, *rest)
     else:
-        for c in value: os.write(fd, c.encode()); watch(0.03 if rest[0] != GUEST else 0.08)
-        if len(rest) > 1: say(rest[1])
-        watch(0.25); os.write(fd, b"\r"); watch(40, rest[0]); watch(0.5)
+        for c in value: os.write(fd, c.encode()); watch(0.09)
 json.dump({"size": [W, H], "events": events, "end": time.time() - start}, open(sys.argv[1], "w"))
 print(f"{time.time() - start:.0f} s")
