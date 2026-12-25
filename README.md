@@ -6,8 +6,10 @@ SELECT * FROM linux;
 
 That query boots Linux. The kernel runs on a RISC-V computer whose CPU is one PL/pgSQL function and whose RAM is a table. There is no C extension, nothing to install on the server, and no superuser needed. It is one `.sql` file.
 
+Download `linux.sql` from the [latest release](https://github.com/sujay1844/select-linux/releases/latest) and load it into a database you don't mind losing.
+
 ```
-psql -f dist/linux.sql                    # 2 seconds
+psql -f linux.sql                         # 2 seconds
 psql -c "SELECT * FROM linux"             # boots, 2.3 seconds
 ```
 
@@ -59,7 +61,7 @@ Type at it with `INSERT INTO linux VALUES ('uname -a') RETURNING *`, or sit down
 ./terminal.py linux -d mydb               # needs psql and Python, Ctrl-] leaves
 ```
 
-Add SQLite with `psql -f dist/sqlite.sql`, which is a single `INSERT` into `linux.files`.
+Add SQLite with `psql -f sqlite.sql`, also in the release, which is a single `INSERT` into `linux.files`.
 
 ## How it works
 
@@ -110,7 +112,7 @@ One CPU, 32 MB of RAM, no network, and no disk apart from RAM. A session needs a
 
 ## Building
 
-`dist/linux.sql` needs the guest, which `guest/build.sh kernel userland pack layout sqlite` builds in an Ubuntu VM, and then `python3 src/build.py`.
+`dist/linux.sql` needs the guest, which `guest/build.sh kernel userland pack layout sqlite` builds in an Ubuntu VM from the source archives in the release, and then `python3 src/build.py`.
 
 ```
 ./pg.sh start                             # a throwaway PostgreSQL in /tmp
@@ -122,4 +124,4 @@ test/compare.py 10000000 1000000 'ls\n'   # against the reference CPU
 ./pg.sh psql -f src/train.sql -c "CALL linux.train(4)"   # find the hot paths again
 ```
 
-`dist/linux.sql` contains Linux and BusyBox, which are GPLv2. `guest/` has the configuration and scripts to build them from unmodified sources.
+`dist/linux.sql` contains Linux and BusyBox, which are GPLv2. Each release includes their complete, unmodified sources, and `guest/` has the configuration and scripts that build them.
