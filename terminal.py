@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A terminal for the computer in your database: ./terminal.py [machine] [psql arguments]. Ctrl-] leaves."""
-import base64, os, select, subprocess, sys, termios, tty
+import base64, os, re, select, subprocess, sys, termios, tty
 
 name, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ("linux", sys.argv[1:])
 psql = subprocess.Popen(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -40,7 +40,9 @@ try:
             keys = os.read(0, 4096).decode(errors="ignore")
             if "\x1d" in keys: break
         else: keys = ""
-        text = show(ask(f"linux.type({quote(keys)}, {quote(name)}, 1)")) or text
+        # Programs tell the Escape key from an arrow key by the pause after it, so it goes by itself.
+        for part in re.split(r"(?<=\x1b)(?![\[O]|$)", keys):
+            text = show(ask(f"linux.type({quote(part)}, {quote(name)}, 1)")) or text
 finally:
     termios.tcsetattr(0, termios.TCSADRAIN, before)
     print()
