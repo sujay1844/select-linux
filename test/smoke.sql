@@ -4,6 +4,7 @@
 \pset format unaligned
 \set QUIET on
 SET statement_timeout = '30s';
+SELECT CASE count(*) FILTER (WHERE s LIKE '%Welcome to Linux%') WHEN 1 THEN 'ok   ' ELSE 'FAIL ' END || 'SELECT * FROM linux' FROM linux.screen('smoke select') s;
 SELECT 'ok   boot: ' || linux.boot('smoke', true);
 CREATE FUNCTION pg_temp.is(name text, got text, wanted text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN RETURN CASE WHEN got IS NOT DISTINCT FROM wanted THEN 'ok   ' || name ELSE format('FAIL %s: got %L, wanted %L', name, got, wanted) END; END $$;
@@ -14,6 +15,7 @@ SELECT pg_temp.is('long command', pg_temp.sh('echo ' || repeat('0123456789 ', 20
 SELECT pg_temp.is('wraps at the edge', pg_temp.sh('echo ' || repeat('a', 71)), repeat('a', 71));
 SELECT pg_temp.is('no output', (SELECT count(*) FROM linux.sh('true', 'smoke'))::text, '0');
 SELECT pg_temp.is('here document', pg_temp.sh(E'cat <<END\na\n\nb\nEND'), E'a\n\nb');
+SELECT pg_temp.is('blank line, no newline', pg_temp.sh('echo; echo; echo x; printf y'), E'\n\nx\ny');
 SELECT pg_temp.is('unicode', pg_temp.sh('echo "naïve ☃ 🐘"'), 'naïve ☃ 🐘');
 SELECT pg_temp.is('arithmetic', pg_temp.sh($$awk 'BEGIN {printf "%.6f %d\n", exp(1) * 100 / 7, 2^31 % 1000}'$$), '38.832598 648');
 SELECT pg_temp.is('md5', pg_temp.sh('seq 1 1000 | md5sum'), md5((SELECT string_agg(g || E'\n', '' ORDER BY g) FROM generate_series(1, 1000) g)) || '  -');

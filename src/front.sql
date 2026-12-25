@@ -2,10 +2,11 @@
 
 -- The console's text as a terminal would show it, booting the machine if there isn't one yet.
 CREATE OR REPLACE FUNCTION linux.screen(name text DEFAULT 'linux') RETURNS SETOF text LANGUAGE plpgsql AS $$
-DECLARE t text;
+DECLARE m int; t text;
 BEGIN
   IF NOT EXISTS (SELECT FROM linux.machine m WHERE m.name = screen.name) THEN PERFORM linux.boot(name, true); END IF;
-  SELECT string_agg(c.output, '' ORDER BY c.seq) INTO t FROM linux.console c WHERE c.machine = linux.id(name);
+  m := linux.id(name);                -- in the query below, the planner would look for it as of before the boot
+  SELECT string_agg(c.output, '' ORDER BY c.seq) INTO t FROM linux.console c WHERE c.machine = m;
   RETURN QUERY SELECT l FROM string_to_table(regexp_replace(t, E'\r|\x1b\\[[0-9;?]*[A-Za-z]|\x1b.', '', 'g'), E'\n') l;
 END $$;
 
