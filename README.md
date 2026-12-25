@@ -124,4 +124,6 @@ test/compare.py 10000000 1000000 'ls\n'   # against the reference CPU
 ./pg.sh psql -f src/train.sql -c "CALL linux.train(4)"   # find the hot paths again
 ```
 
-`dist/linux.sql` contains Linux and BusyBox, which are GPLv2. Each release includes their complete, unmodified sources, and `guest/` has the configuration and scripts that build them.
+## License
+
+My code is MIT. `linux.sql` also contains Linux and BusyBox, which are GPLv2. Each release includes their complete, unmodified sources, and `guest/` has the configuration and scripts that build them.
