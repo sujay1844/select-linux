@@ -1,7 +1,7 @@
 -- What the compiler learns from: a boot, then everyday commands. Each round profiles whatever is still interpreted.
 \set ON_ERROR_STOP on
 \pset tuples_only on
-CREATE OR REPLACE PROCEDURE linux.train(rounds int, threshold int DEFAULT 200) LANGUAGE plpgsql AS $$
+CREATE OR REPLACE PROCEDURE linux.train(rounds int, threshold int DEFAULT 50) LANGUAGE plpgsql AS $$
 DECLARE m int; command text; r record; began timestamptz;
 BEGIN
   FOR round IN 1 .. rounds LOOP

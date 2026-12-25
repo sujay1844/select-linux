@@ -18,22 +18,17 @@ CREATE OR REPLACE FUNCTION linux.peek(m int, address int8, length int) RETURNS b
   ) p ON true
 $$;
 
-CREATE OR REPLACE FUNCTION linux.poke(m int, address int8, bytes bytea) RETURNS void LANGUAGE plpgsql AS $$
-DECLARE at int8; page_ int; word int; shift int; words int8[];
-BEGIN
-  FOR i IN 0 .. length(bytes) - 1 LOOP
-    at := address + i;
-    IF page_ IS DISTINCT FROM at >> 12 THEN
-      IF page_ IS NOT NULL THEN UPDATE linux.ram SET data = words WHERE machine = m AND page = page_; END IF;
-      page_ := at >> 12;
-      INSERT INTO linux.ram VALUES (m, page_, array_fill(0::int8, ARRAY[1024])) ON CONFLICT DO NOTHING;
-      SELECT data INTO words FROM linux.ram WHERE machine = m AND page = page_;
-    END IF;
-    word := (at & 4095) / 4 + 1; shift := (at & 3) * 8;
-    words[word] := (words[word] & ~(255::int8 << shift)) | (get_byte(bytes, i)::int8 << shift);
-  END LOOP;
-  UPDATE linux.ram SET data = words WHERE machine = m AND page = page_;
-END $$;
+CREATE OR REPLACE FUNCTION linux.poke(m int, address int8, bytes bytea) RETURNS void LANGUAGE sql AS $$
+  WITH piece AS MATERIALIZED (
+    SELECT g AS page, overlay(linux.peek(m, g * 4096::int8, 4096) PLACING
+             substring(bytes FROM greatest(g * 4096::int8 - address, 0)::int + 1 FOR (4096 - greatest(address - g * 4096::int8, 0))::int)
+             FROM greatest(address - g * 4096::int8, 0)::int + 1) AS b
+    FROM generate_series((address >> 12)::int, ((address + length(bytes) - 1) >> 12)::int) g
+  )
+  INSERT INTO linux.ram SELECT m, p.page, ARRAY(
+      SELECT get_byte(b, i) + (get_byte(b, i + 1) << 8) + (get_byte(b, i + 2) << 16) + (get_byte(b, i + 3)::int8 << 24) FROM generate_series(0, 4092, 4) i) FROM piece p
+    ON CONFLICT ON CONSTRAINT ram_pkey DO UPDATE SET data = excluded.data
+$$;
 
 -- A new machine, switched on but not yet running. The clock is set through the kernel command line.
 CREATE OR REPLACE FUNCTION linux.create(name text DEFAULT 'linux', clock timestamptz DEFAULT NULL) RETURNS int LANGUAGE plpgsql AS $$
@@ -75,7 +70,7 @@ CREATE OR REPLACE FUNCTION linux.sh(command text, name text DEFAULT 'linux') RET
 DECLARE lines text[] := string_to_array(replace(linux.type(command || E'\n', name, 4000), E'\r', ''), E'\n');
 BEGIN
   -- The first line is the command being typed, and the last is the next prompt.
-  RETURN QUERY SELECT l FROM unnest(lines[2 + regexp_count(command, E'\n') : cardinality(lines) - 1]) l;
+  RETURN QUERY SELECT l FROM unnest(lines[2 + length(command) - length(replace(command, E'\n', '')) : cardinality(lines) - 1]) l;
 END $$;
 
 -- Copy a machine, running programs and all, as it is now or as it was just before a moment in linux.history.

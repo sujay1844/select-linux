@@ -142,9 +142,8 @@ CREATE OR REPLACE VIEW linux.files AS
          linux.content(m.id, f.inode) AS content
   FROM linux.machine m, linux.walk(m.id) f, LATERAL (SELECT linux.word(m.id, f.inode + linux.at('inode_mode')) & 65535 AS mode) q;
 
--- Changes through the views. Deleting asks the shell, and editing a file changes the page cache under the kernel's nose.
+-- Changes through the views.
 CREATE OR REPLACE FUNCTION linux.change_view() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE m int; inode_ int8; pages int;
 BEGIN
   IF TG_TABLE_NAME = 'processes' THEN
     PERFORM linux.sh('kill -9 ' || OLD.pid, OLD.machine);
@@ -160,27 +159,22 @@ BEGIN
     RETURN NEW;
   END IF;
   IF NEW.path <> OLD.path THEN PERFORM linux.sh(format('mv %s %s', linux.quote(OLD.path), linux.quote(NEW.path)), OLD.machine); END IF;
-  IF NEW.content IS DISTINCT FROM OLD.content THEN
-    m := linux.id(OLD.machine);
-    SELECT f.inode INTO inode_ FROM linux.walk(m) f WHERE f.path = NEW.path;
-    SELECT count(*) INTO pages FROM linux.file_pages(m, inode_);
-    IF OLD.type <> 'file' OR length(NEW.content) > pages * 4096 THEN
-      PERFORM linux.write_file(NEW.path, NEW.content, OLD.machine);
-    ELSE
-      PERFORM linux.poke(m, p.page * 4096::int8, rpad_bytes) FROM linux.file_pages(m, inode_) p,
-        LATERAL (SELECT substring(NEW.content || decode(repeat('00', 4096), 'hex') FROM p.index * 4096 + 1 FOR 4096) AS rpad_bytes) q WHERE length(rpad_bytes) > 0;
-      PERFORM linux.poke(m, inode_ - 3221225472 + linux.at('inode_size'), 
-        decode(lpad(to_hex(length(NEW.content) & 255), 2, '0') || lpad(to_hex((length(NEW.content) >> 8) & 255), 2, '0') || lpad(to_hex((length(NEW.content) >> 16) & 255), 2, '0') || lpad(to_hex(length(NEW.content) >> 24), 2, '0'), 'hex'));
-    END IF;
-  END IF;
+  IF NEW.content IS DISTINCT FROM OLD.content THEN PERFORM linux.write_file(NEW.path, NEW.content, OLD.machine); END IF;
   RETURN NEW;
 END $$;
 CREATE OR REPLACE FUNCTION linux.quote(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT '''' || replace(t, '''', '''\''''') || '''' $$;
 
--- Write a file by typing it, in base64, into the shell.
+-- Write a file. The shell makes it the right size, unless it is already, and then its pages change under the kernel's nose.
 CREATE OR REPLACE FUNCTION linux.write_file(path text, content bytea, name text DEFAULT 'linux') RETURNS void LANGUAGE plpgsql AS $$
+DECLARE m int := linux.id(name); size int := length(content); inode int8; answer text;
 BEGIN
-  PERFORM linux.sh(format(E'base64 -d > %s <<END\n%s\nEND', linux.quote(path), encode(content, 'base64')), name);
+  SELECT f.inode INTO inode FROM linux.walk(m) f WHERE f.path = write_file.path;
+  IF NOT FOUND OR size <> linux.long(m, inode + linux.at('inode_size')) OR (size + 4095) / 4096 <> (SELECT count(*) FROM linux.file_pages(m, inode)) THEN
+    SELECT string_agg(l, E'\n') INTO answer FROM linux.sh(format('dd if=/dev/zero of=%2$s bs=%1$s count=%3$s 2>&-', greatest(size, 1), linux.quote(path), least(size, 1)), name) l;
+    IF answer <> '' THEN RAISE '%', answer; END IF;
+    SELECT f.inode INTO STRICT inode FROM linux.walk(m) f WHERE f.path = write_file.path;
+  END IF;
+  PERFORM linux.poke(m, p.page * 4096::int8, substring(content FROM p.index * 4096 + 1 FOR 4096)) FROM linux.file_pages(m, inode) p WHERE p.index * 4096 < size;
 END $$;
 
 CREATE OR REPLACE TRIGGER change INSTEAD OF DELETE ON linux.processes FOR EACH ROW EXECUTE FUNCTION linux.change_view();

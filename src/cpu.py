@@ -183,6 +183,21 @@ def interpreter():
             ELSE ({r1} # {S} < {r2} # {S})::int4 END;
           pc := pc + 4;
           CONTINUE;
+        ELSIF ir & 95 = 23 THEN
+          {rd} := CASE WHEN ir & 32 = 0 THEN pc + (ir & 4294963200) ELSE ir & 4294963200 END & {M};
+          pc := pc + 4;
+          CONTINUE;
+        ELSIF ir & 127 = 111 THEN
+          {count} + 1;
+          IF ir & 3968 <> 0 THEN {rd} := pc + 4; END IF;
+          pc := (pc + ((((ir >> 31) << 20) | (ir & 1044480) | ((ir >> 9) & 2048) | ((ir >> 20) & 2046)) # 1048576) - 1048576) & {M};
+          EXIT;
+        ELSIF ir & 127 = 103 THEN
+          {count} + 1;
+          v := pc + 4;
+          pc := ({r1} + {imm}) & 4294967294;
+          IF ir & 3968 <> 0 THEN {rd} := v; END IF;
+          EXIT;
         END IF;
 
         {count} + 1;
@@ -191,18 +206,7 @@ def interpreter():
         f3 := ((ir >> 12) & 7)::int4;
         rd := ((ir >> 7) & 31)::int4 + 1;
         a := {r1};
-        IF op = 111 THEN
-          IF rd <> 1 THEN x[rd] := pc + 4; END IF;
-          pc := (pc + ((((ir >> 31) << 20) | (ir & 1044480) | ((ir >> 9) & 2048) | ((ir >> 20) & 2046)) # 1048576) - 1048576) & {M};
-          EXIT;
-        ELSIF op = 103 THEN
-          v := pc + 4;
-          pc := (a + {imm}) & 4294967294;
-          IF rd <> 1 THEN x[rd] := v; END IF;
-          EXIT;
-        ELSIF op = 55 THEN v := ir & 4294963200;
-        ELSIF op = 23 THEN v := (pc + (ir & 4294963200)) & {M};
-        ELSIF op = 51 AND ir >> 25 = 1 THEN
+        IF op = 51 AND ir >> 25 = 1 THEN
           b := {r2};
           IF f3 = 0 THEN v := ((a * (b & 65535)) + (((a * (b >> 16)) & 65535) << 16)) & {M};
           ELSIF f3 = 3 THEN v := {MULHU};
@@ -531,7 +535,8 @@ BEGIN
   IF profiling THEN
     INSERT INTO linux.heat AS h (key, fresh) SELECT q.at, heat[q.at] FROM generate_series(0, 2097151) q(at) WHERE heat[q.at] IS NOT NULL
       ON CONFLICT ON CONSTRAINT heat_pkey DO UPDATE SET fresh = h.fresh + excluded.fresh;
-    UPDATE linux.heat h SET entries = h.entries + uses[t.id] FROM linux.trace t WHERE t.key = h.key AND uses[t.id] > 0;
+    INSERT INTO linux.heat AS h (key, entries) SELECT t.key, uses[t.id] FROM linux.trace t WHERE t.key >= 0 AND uses[t.id] > 0
+      ON CONFLICT ON CONSTRAINT heat_pkey DO UPDATE SET entries = h.entries + excluded.entries;
     INSERT INTO linux.code SELECT q.at, ARRAY(SELECT mem[g] FROM generate_series(seen[q.at] << 10, (seen[q.at] << 10) + 1023) g)
       FROM generate_series(0, 1023) q(at) WHERE seen[q.at] IS NOT NULL ON CONFLICT DO NOTHING;
   END IF;
