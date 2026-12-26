@@ -1,3 +1,5 @@
+
+
 # SELECT linux
 
 ```sql
@@ -13,9 +15,7 @@ psql -f linux.sql                         # 2 seconds
 psql -c "SELECT * FROM linux"             # boots, 2.3 seconds
 ```
 
-<!-- VIDEO GOES HERE. Edit this file on github.com and drag demo.mp4 onto the empty line below. GitHub uploads it and leaves a link, which it shows as a player. -->
-
-
+https://github.com/user-attachments/assets/84826904-44de-4753-bd87-f7771c31cdbd
 
 | | |
 |---|---|
