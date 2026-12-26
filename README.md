@@ -72,6 +72,8 @@ Add SQLite with `psql -f sqlite.sql`, also in the release, which is a single `IN
 
 ## How it works
 
+This is the short version. [The long one](docs/how-it-works.md) follows real machine code through the compiler, explains how page faults are caught, and lists what PL/pgSQL charges for everything.
+
 **The machine** is a 32-bit RISC-V, RV32IMA with supervisor mode and Sv32 paging. A row in `linux.machine` holds the registers. `linux.ram` holds 4 KB pages, and missing pages are zeros. Time is the number of instructions executed, and the clock skips ahead when the machine is idle, so `sleep 60` does not take a minute.
 
 **The interpreter** in [`src/cpu.py`](src/cpu.py) decodes one instruction at a time. In PL/pgSQL a statement costs about 330 host instructions before it does any work, and an operator inside it costs 20 to 50. So each kind of RISC-V instruction is one enormous expression.
