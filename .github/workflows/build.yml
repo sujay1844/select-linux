@@ -71,7 +71,10 @@ jobs:
       - name: The terminal
         run: PATH=$PGBIN:$PATH python3 test/terminal.py -h /tmp/select-linux-pg -U postgres
       - name: The same kernel and disk in QEMU
-        run: python3 test/qemu.py
+        run: |                           # Ubuntu's QEMU comes without 32-bit firmware
+          curl -fsSL --retry 5 -o /tmp/opensbi.bin https://raw.githubusercontent.com/qemu/qemu/v8.2.2/pc-bios/opensbi-riscv32-generic-fw_dynamic.bin
+          echo "997c7e351c9b3b361f4cfb0b8fa4bef2011005f3a30b8eb9b3cca91da8a2625a  /tmp/opensbi.bin" | sha256sum -c
+          python3 test/qemu.py -bios /tmp/opensbi.bin
 
   release:
     if: github.ref_type == 'tag'
