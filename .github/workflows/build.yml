@@ -1,0 +1,91 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: guest
+        if: github.ref_type != 'tag'     # a release is always built from source
+        with:
+          path: guest/out
+          key: guest-${{ hashFiles('guest/**') }}
+      - if: steps.guest.outputs.cache-hit != 'true'
+        run: guest/build.sh packages sources kernel userland pack layout sqlite
+      - name: Is it the guest that src/profile.tsv was measured on?
+        run: |
+          cd guest/out && sha256sum -c ../SHA256SUMS && exit
+          echo "::${{ github.ref_type == 'tag' && 'error' || 'warning' }}::The guest changed, so linux.sql may be slow. Run src/train.sql, then update src/profile.tsv and guest/SHA256SUMS."
+          ${{ github.ref_type != 'tag' }}
+      - run: python3 src/build.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build
+          path: |
+            dist
+            guest/out
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: .github/postgres.sh ${{ matrix.postgres }}
+      - run: test/version.sh /usr/lib/postgresql/${{ matrix.postgres }}/bin
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PGBIN: /usr/lib/postgresql/17/bin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: .github/postgres.sh 17 qemu-system-misc
+      - run: ./pg.sh start && ./pg.sh psql -q -v ON_ERROR_STOP=1 -f dist/linux.sql
+      - name: Boot, against the reference CPU
+        run: python3 test/compare.py 10400000 1000000
+      - name: A session, against the reference CPU
+        run: python3 test/compare.py 14000000 1000000 'ls -l / | wc; sleep 1 & ps; echo $((6*7))\n'
+      - name: The terminal
+        run: PATH=$PGBIN:$PATH python3 test/terminal.py -h /tmp/select-linux-pg -U postgres
+      - name: The same kernel and disk in QEMU
+        run: python3 test/qemu.py
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, test, compare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: bash guest/sources.sh       # the GPL wants these next to the binaries
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.sql ~/src/linux-*.tar.xz ~/src/busybox-*.tar.bz2 ~/src/musl-*.tar.gz --verify-tag --title "$GITHUB_REF_NAME" --notes-file .github/release.md
+        env:
+          GH_TOKEN: ${{ github.token }}

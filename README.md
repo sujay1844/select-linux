@@ -13,7 +13,14 @@ psql -f linux.sql                         # 2 seconds
 psql -c "SELECT * FROM linux"             # boots, 2.3 seconds
 ```
 
-![A psql session that boots Linux, deletes /bin and /etc, rolls back, and runs SQLite inside](demo.gif)
+<!-- VIDEO GOES HERE. Edit this file on github.com and drag demo.mp4 onto the empty line below. GitHub uploads it and leaves a link, which it shows as a player. -->
+
+
+
+| | |
+|---|---|
+| ![SELECT * FROM linux prints a kernel log and a shell prompt](docs/boot.png) | ![rm -rf /bin /etc inside a transaction, then ROLLBACK, and the files are back](docs/rollback.png) |
+| ![A process list from a SELECT, before and after a DELETE kills sleep](docs/processes.png) | ![top, running on Linux in PostgreSQL](docs/top.png) |
 
 The kernel is unmodified Linux 6.12 with virtual memory, processes and a BusyBox userland. `vi` works. So does SQLite, so you can run a database on Linux on your database.
 
@@ -104,7 +111,7 @@ The first boot I got took 20 seconds and 44 million instructions. The database n
 
 [`ref/emu.c`](ref/emu.c) is a second implementation of the same machine, in C, and it exists only to disagree. [`test/compare.py`](test/compare.py) runs both and compares every register along the way and all 32 MB of RAM at the end. It covers the boot and sessions with floating point, signals, pipes and random data. The same kernel and disk also boot in QEMU.
 
-I have tested PostgreSQL 14 to 19, on macOS and Linux, installed by an ordinary user. I have not tried it on a hosted service yet.
+Every push builds the kernel from source, runs the comparison, and tests PostgreSQL 14 to 19 as an ordinary user. I have not tried it on a hosted service yet.
 
 ## Limits
 
@@ -112,7 +119,14 @@ One CPU, 32 MB of RAM, no network, and no disk apart from RAM. A session needs a
 
 ## Building
 
-`dist/linux.sql` needs the guest, which `guest/build.sh kernel userland pack layout sqlite` builds in an Ubuntu VM from the source archives in the release, and then `python3 src/build.py`.
+On Ubuntu 24.04, this downloads the sources and builds the kernel, BusyBox, SQLite and then `dist/linux.sql`.
+
+```
+guest/build.sh packages sources kernel userland pack layout sqlite
+python3 src/build.py
+```
+
+The guest comes out the same to the byte each time, and `guest/SHA256SUMS` says what it should be. It matters because the compiler's list of hot paths in `src/profile.tsv` is a list of addresses. If you change the guest, find them again with the last command here.
 
 ```
 ./pg.sh start                             # a throwaway PostgreSQL in /tmp
@@ -123,6 +137,8 @@ test/replica.sh                           # look at the machine from a replica
 test/compare.py 10000000 1000000 'ls\n'   # against the reference CPU
 ./pg.sh psql -f src/train.sql -c "CALL linux.train(4)"   # find the hot paths again
 ```
+
+To release, push a tag such as `v0.2.0`. [The workflow](.github/workflows/build.yml) builds everything again from source and publishes it if every test passes.
 
 ## License
 

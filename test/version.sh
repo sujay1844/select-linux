@@ -7,4 +7,4 @@ trap './pg.sh stop; rm -rf "$(dirname "$SL_PG")"' EXIT
 # As an ordinary user, like on a hosted database.
 ./pg.sh psql -q -c "CREATE ROLE app LOGIN" -c "CREATE DATABASE app OWNER app"; export SL_DB=app PGOPTIONS="-c role=app"
 ./pg.sh psql -q -v ON_ERROR_STOP=1 -f dist/linux.sql 2>&1 | grep -v NOTICE | grep -A6 ERROR && exit 1
-./pg.sh psql -q -f test/smoke.sql 2>&1 | cut -c1-300
+./pg.sh psql -q -f test/smoke.sql 2>&1 | cut -c1-300 | awk '{ print } /^FAIL/ { bad = 1 } END { exit bad }'

@@ -2,10 +2,6 @@
 set -euo pipefail
 cd ~/src
 SYS=$HOME/src/sysroot
-for p in musl:tar.gz crt:tar.xz busybox:tar.bz2; do
-  d=${p%%:*}; [ -d $d ] || { mkdir $d && tar xf $d.${p#*:} -C $d --strip-components=1; }
-done
-until [ -d headers/include/asm ]; do sleep 1; done
 mkdir -p $SYS/lib $SYS/bin
 ARCHF="-march=rv32ima_zicsr_zifencei -mabi=ilp32 -mstrict-align"
 cd musl
